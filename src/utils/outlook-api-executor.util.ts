@@ -7,6 +7,7 @@ import {
   retryWithBackoff,
 } from './retry.util';
 import { GraphRateLimiterService } from '../services/shared/graph-rate-limiter.service';
+import { describeError, errorStack } from './safe-error.util';
 
 /**
  * Options for executing Microsoft Graph API calls
@@ -190,7 +191,7 @@ export async function executeGraphApiCall<T>(
         logger.warn(`Resource not found (likely deleted): ${resourceName}`);
         return null;
       }
-      logger.error(`Resource not found: ${resourceName}`, error);
+      logger.error(`Resource not found: ${resourceName}: ${describeError(error)}`, errorStack(error));
     }
 
     throw error;

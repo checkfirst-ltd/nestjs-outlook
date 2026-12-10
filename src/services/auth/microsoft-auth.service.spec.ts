@@ -1,6 +1,9 @@
+import { inspect } from "util";
 import IoRedisMock from "ioredis-mock";
 import axios from "axios";
+import { Logger } from "@nestjs/common";
 import { EventEmitter2 } from "@nestjs/event-emitter";
+import { QueryFailedError } from "typeorm";
 import {
   MicrosoftAuthService,
   OutlookEmailBackfillResult,
@@ -609,5 +612,97 @@ describe("MicrosoftAuthService backfillOutlookEmails", () => {
     const result = await service.backfillOutlookEmails();
     expect(result).toEqual({ processed: 0, updated: 0, skipped: 0, failed: 0 });
     expect(update).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * A failed refresh must never log credentials. Logging the raw error leaked
+ * them: an AxiosError carries the request form body (client_secret,
+ * refresh_token), and a failed token save throws a QueryFailedError carrying
+ * the SQL parameters (the new tokens). Host loggers that serialize error
+ * objects wrote both to their log sink.
+ */
+describe("MicrosoftAuthService refresh failure logging", () => {
+  const actualAxios = jest.requireActual<typeof import("axios")>("axios");
+  const credentials = [
+    baseConfig.clientSecret,
+    "OLD_REFRESH_TOKEN",
+    "NEW_ACCESS_TOKEN",
+    "NEW_REFRESH_TOKEN",
+  ];
+
+  function buildService(update: jest.Mock): TokenService {
+    const repo = {
+      findOne: jest.fn(async () => makeUser({ scopes: "offline_access Calendars.ReadWrite" })),
+      update,
+      save: jest.fn(),
+    };
+    return new MicrosoftAuthService(
+      new EventEmitter2(),
+      {} as never, // EmailService
+      {} as never, // MicrosoftSubscriptionService
+      baseConfig as never,
+      {} as never, // csrfTokenRepository
+      repo as never,
+      new InMemoryOutlookLockStore(),
+    ) as unknown as TokenService;
+  }
+
+  beforeEach(() => {
+    mockedAxios.post.mockReset();
+    mockedAxios.isAxiosError.mockImplementation(actualAxios.isAxiosError);
+  });
+
+  it.each<[string, () => jest.Mock]>([
+    [
+      "Microsoft rejects the refresh with a transient error",
+      () => {
+        // Reject with the request the service actually built, as axios does.
+        mockedAxios.post.mockImplementation((url, data, config) =>
+          Promise.reject(
+            new actualAxios.AxiosError(
+              "Request failed with status code 503",
+              "ERR_BAD_RESPONSE",
+              { ...config, url, data } as never,
+              {},
+              { status: 503, data: { error: "temporarily_unavailable" } } as never,
+            ),
+          ),
+        );
+        return jest.fn();
+      },
+    ],
+    [
+      "saving the refreshed tokens fails",
+      () => {
+        mockedAxios.post.mockResolvedValue({
+          data: { access_token: "NEW_ACCESS_TOKEN", refresh_token: "NEW_REFRESH_TOKEN", expires_in: 3600 },
+        });
+        return jest.fn().mockRejectedValue(
+          new QueryFailedError(
+            "UPDATE `microsoft_users` SET `access_token` = ?, `refresh_token` = ? WHERE `id` = ?",
+            ["NEW_ACCESS_TOKEN", "NEW_REFRESH_TOKEN", 1],
+            new Error("Lock wait timeout exceeded"),
+          ),
+        );
+      },
+    ],
+  ])("logs no credentials when %s", async (_case, arrange) => {
+    const update = arrange();
+    const logged = jest.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
+
+    try {
+      await expect(
+        buildService(update).refreshAccessToken("OLD_REFRESH_TOKEN", 1),
+      ).rejects.toThrow("Failed to refresh access token from Microsoft");
+
+      expect(logged).toHaveBeenCalled();
+      const output = inspect(logged.mock.calls, { depth: Infinity });
+      for (const credential of credentials) {
+        expect(output).not.toContain(credential);
+      }
+    } finally {
+      logged.mockRestore();
+    }
   });
 });
