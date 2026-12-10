@@ -756,8 +756,6 @@ export class MicrosoftAuthService {
         client_secret: this.clientSecret,
       });
 
-      this.logger.debug(`[${correlationId}] Token request payload: ${postData.toString()}`);
-
       const tokenResponse = await axios.post<MicrosoftTokenApiResponse>(
         this.tokenEndpoint,
         postData,
