@@ -1,5 +1,12 @@
 # Changelog
 
+## [10.5.2](https://github.com/checkfirst-ltd/nestjs-outlook/compare/v10.5.1...v10.5.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **auth:** stop logging the token request payload ([#225](https://github.com/checkfirst-ltd/nestjs-outlook/issues/225)) ([6e66f74](https://github.com/checkfirst-ltd/nestjs-outlook/commit/6e66f74f20dd949933cf3ead916d41b466f5e3bf))
+
 ## [10.5.1](https://github.com/checkfirst-ltd/nestjs-outlook/compare/v10.5.0...v10.5.1) (2026-11-19)
 
 
