@@ -19,6 +19,7 @@ import { FindOptionsWhere, Repository } from 'typeorm';
 import { MicrosoftUser } from '../../entities/microsoft-user.entity';
 import { retryWithBackoff, isNonRetryableError, classifySubscriptionError } from '../../utils/retry.util';
 import { TtlCache } from '../../utils/ttl-cache.util';
+import { describeError, errorStack } from '../../utils/safe-error.util';
 import { MailboxInactiveError } from '../../errors/mailbox-inactive.error';
 import { CsrfValidationError } from '../../errors/csrf-validation.error';
 import { MicrosoftRefreshTokenInvalidError } from '../../errors/microsoft-refresh-token-invalid.error';
@@ -500,7 +501,7 @@ export class MicrosoftAuthService {
       const identifier = params.internalUserId
         ? `internal user ID ${String(params.internalUserId)}`
         : `external user ID ${params.externalUserId}`;
-      this.logger.error(`Error getting access token for ${identifier}:`, error);
+      this.logger.error(`Error getting access token for ${identifier}: ${describeError(error)}`, errorStack(error));
       throw new Error(`Failed to get valid access token: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
   }
@@ -831,7 +832,7 @@ export class MicrosoftAuthService {
           }
         );
       } else {
-        this.logger.error(`[${correlationId}] Error exchanging code for token:`, error);
+        this.logger.error(`[${correlationId}] Error exchanging code for token: ${describeError(error)}`, errorStack(error));
       }
       throw new Error('Failed to exchange code for token');
     }
@@ -1208,7 +1209,7 @@ export class MicrosoftAuthService {
       }
     } catch (error) {
       if (error instanceof MicrosoftRefreshTokenInvalidError) throw error;
-      this.logger.error(`Error refreshing access token for user ID ${String(internalUserId)}:`, error);
+      this.logger.error(`Error refreshing access token for user ID ${String(internalUserId)}: ${describeError(error)}`, errorStack(error));
       throw new Error('Failed to refresh access token from Microsoft');
     }
   }

@@ -27,6 +27,7 @@ import {
 } from "../../utils/retry.util";
 import { DuplicateTransactionIdError } from "../../errors/duplicate-transaction-id.error";
 import { TtlCache } from "../../utils/ttl-cache.util";
+import { describeError, errorStack } from "../../utils/safe-error.util";
 import { normalizeAllDayEventTimes } from "../../utils/all-day-event.util";
 
 // Event type constants
@@ -1450,7 +1451,7 @@ export class CalendarService {
       return response?.data as Event;
     } catch (error) {
       // For other errors, throw
-      this.logger.error("Error fetching event details:", error);
+      this.logger.error(`Error fetching event details: ${describeError(error)}`, errorStack(error));
       throw error;
     }
   }
