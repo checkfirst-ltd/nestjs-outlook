@@ -9,6 +9,7 @@ import { MicrosoftAuthService } from '../../services/auth/microsoft-auth.service
 import { AppOnlyAuthService } from '../../services/auth/app-only-auth.service';
 import { UserIdConverterService } from '../../services/shared/user-id-converter.service';
 import { GraphRateLimiterService } from '../../services/shared/graph-rate-limiter.service';
+import { InMemoryOutlookLockStore, OutlookLockStore } from '../../services/shared/outlook-lock.store';
 import { OutlookWebhookSubscriptionRepository } from '../../repositories/outlook-webhook-subscription.repository';
 import { MicrosoftTenantRepository } from '../../repositories/microsoft-tenant.repository';
 import { MicrosoftUser } from '../../entities/microsoft-user.entity';
@@ -70,6 +71,8 @@ export interface SharedSubstrate {
   graph: ChaosGraph;
   db: ChaosDb;
   metrics: ChaosMetrics;
+  /** One lock store for every replica — models the Redis backend shared across ECS tasks. */
+  lockStore: OutlookLockStore;
 }
 
 export interface WorldOptions {
@@ -108,6 +111,7 @@ export function buildChaosWorld(mockedAxios: AxiosMockLike, options: WorldOption
     graph.mailboxConcurrencyLimit = options.mailboxConcurrencyLimit;
   }
   const db = reuse?.db ?? new ChaosDb(engine, metrics, options.dbLatencyMs ?? { min: 0, max: 0 });
+  const lockStore = reuse?.lockStore ?? new InMemoryOutlookLockStore();
   // A reused world's Graph is already routed onto the shared axios mock; installing again is a no-op risk.
   if (!reuse) graph.install(mockedAxios);
 
@@ -277,6 +281,7 @@ export function buildChaosWorld(mockedAxios: AxiosMockLike, options: WorldOption
     userOrmRepo,
     userIdConverter,
     rateLimiter,
+    lockStore,
   );
   const tenantUserService = new TenantUserService(tenantOrmRepo, userOrmRepo, appOnlyAuthService, config);
   const provisioningService = new TenantProvisioningService(
@@ -303,7 +308,7 @@ export function buildChaosWorld(mockedAxios: AxiosMockLike, options: WorldOption
     db,
     events,
     /** Pass as `WorldOptions.reuse` to wire a second replica over this world's Graph + DB. */
-    substrate: { engine, graph, db, metrics } as SharedSubstrate,
+    substrate: { engine, graph, db, metrics, lockStore } as SharedSubstrate,
     tenants: tenantByKey,
     defaultTenantId: defaultTenant.tenantId,
     services: { subscriptionService, tenantUserService, provisioningService, healthService },

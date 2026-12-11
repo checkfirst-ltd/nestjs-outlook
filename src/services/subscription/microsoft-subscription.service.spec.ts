@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import axios, { AxiosError } from 'axios';
 import { MicrosoftSubscriptionService, AppOnlySubscriptionOptions } from './microsoft-subscription.service';
@@ -7,7 +8,9 @@ import { MicrosoftAuthService } from '../auth/microsoft-auth.service';
 import { AppOnlyAuthService } from '../auth/app-only-auth.service';
 import { UserIdConverterService } from '../shared/user-id-converter.service';
 import { GraphRateLimiterService } from '../shared/graph-rate-limiter.service';
+import { InMemoryOutlookLockStore } from '../shared/outlook-lock.store';
 import { MicrosoftOutlookConfig } from '../../interfaces/config/outlook-config.interface';
+import { OutlookEventTypes } from '../../enums/event-types.enum';
 
 jest.mock('axios');
 const mockedAxios = axios as jest.Mocked<typeof axios>;
@@ -77,6 +80,7 @@ describe('MicrosoftSubscriptionService - App-Only Methods', () => {
       findAllActiveByTenantId: jest.fn(),
       findActiveByTenantAndMicrosoftUser: jest.fn(),
       findActiveSubscriptions: jest.fn(),
+      findExpiredActiveSubscriptions: jest.fn().mockResolvedValue([]),
       findActiveByUserId: jest.fn(),
       findAllActiveByUserId: jest.fn().mockResolvedValue([]),
     } as unknown as jest.Mocked<OutlookWebhookSubscriptionRepository>;
@@ -712,6 +716,363 @@ describe('MicrosoftSubscriptionService - App-Only Methods', () => {
           }),
         }),
       );
+    });
+  });
+
+  // Production incident (Dec 2026): a token outage longer than the 72 h subscription lifetime
+  // left every row isActive=true with a past expiry. The active-only queries never saw them
+  // again, so nothing recovered once tokens worked. These cover the recovery pass.
+  describe('verifySubscriptionHealth — expired-subscription recovery', () => {
+    const HOUR_MS = 3600 * 1000;
+    const otherInternalUserId = 43;
+
+    const expiredRow = (overrides: Partial<OutlookWebhookSubscription> = {}): OutlookWebhookSubscription =>
+      ({
+        id: 10,
+        subscriptionId: 'expired-sub',
+        userId: testInternalUserId,
+        resource: '/me/events',
+        tenantId: null,
+        microsoftUserId: null,
+        isActive: true,
+        expirationDateTime: new Date(Date.now() - 30 * HOUR_MS),
+        lastNotificationAt: new Date(Date.now() - 100 * HOUR_MS),
+        ...overrides,
+      }) as OutlookWebhookSubscription;
+
+    const delegatedUser = {
+      id: testInternalUserId,
+      externalUserId: testExternalUserId,
+      isActive: true,
+      status: 'ACTIVE',
+      microsoftUserId: null,
+      tenant: null,
+    };
+    const tenantUser = {
+      ...delegatedUser,
+      microsoftUserId: testMicrosoftUserId,
+      tenant: { tenantId: testTenantId },
+    };
+
+    const graphCreated = (resource: string, id = 'new-sub') => ({
+      data: {
+        id,
+        resource,
+        changeType: 'created,updated,deleted',
+        clientState: 'cs',
+        notificationUrl: 'https://api.example.com/api/v1/calendar/webhook/notification',
+        expirationDateTime: new Date(Date.now() + 72 * HOUR_MS).toISOString(),
+      },
+    });
+
+    let corruptedQb: Record<string, jest.Mock>;
+
+    const emitted = (event: OutlookEventTypes): unknown[] =>
+      mockEventEmitter.emit.mock.calls.filter(([name]) => name === event).map(([, payload]) => payload);
+    const completedPayload = (): Record<string, unknown> =>
+      emitted(OutlookEventTypes.HEALTH_CHECK_COMPLETED)[0] as Record<string, unknown>;
+
+    /** Seed the expired rows the run starts from; the in-step re-read returns the same rows. */
+    const seedExpired = (rows: OutlookWebhookSubscription[]): void => {
+      mockWebhookRepo.findExpiredActiveSubscriptions.mockResolvedValue(rows);
+      mockWebhookRepo.findAllActiveByUserId.mockImplementation((userId: number) =>
+        Promise.resolve(rows.filter((row) => row.userId === userId)),
+      );
+    };
+
+    const buildServiceWithLock = (lockStore: InMemoryOutlookLockStore): MicrosoftSubscriptionService =>
+      new MicrosoftSubscriptionService(
+        mockMicrosoftAuthService,
+        mockAppOnlyAuthService,
+        mockWebhookRepo,
+        mockEventEmitter,
+        mockConfig,
+        mockMicrosoftUserRepo,
+        mockUserIdConverter,
+        mockRateLimiter,
+        lockStore,
+      );
+
+    beforeEach(() => {
+      mockedAxios.post.mockReset();
+      mockedAxios.delete.mockReset();
+      corruptedQb = {
+        select: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        getRawMany: jest.fn().mockResolvedValue([]),
+      };
+      mockMicrosoftUserRepo.createQueryBuilder = jest.fn().mockReturnValue(corruptedQb);
+      mockWebhookRepo.findActiveSubscriptions.mockResolvedValue([]);
+      mockWebhookRepo.saveSubscription.mockImplementation((sub: Partial<OutlookWebhookSubscription>) =>
+        Promise.resolve(sub as OutlookWebhookSubscription),
+      );
+    });
+
+    it('token OK: recreates, then deactivates the old rows and emits the catch-up event', async () => {
+      seedExpired([expiredRow()]);
+      mockMicrosoftUserRepo.findOne.mockResolvedValue(delegatedUser);
+      mockedAxios.post.mockResolvedValueOnce(graphCreated('/me/events'));
+
+      await service.verifySubscriptionHealth();
+
+      // Recreated through the delegated path.
+      expect(mockedAxios.post).toHaveBeenCalledTimes(1);
+      expect(mockedAxios.post).toHaveBeenCalledWith(
+        'https://graph.microsoft.com/v1.0/subscriptions',
+        expect.objectContaining({ resource: '/me/events' }),
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: `Bearer ${testDelegatedToken}` }),
+        }),
+      );
+      expect(mockRateLimiter.acquirePermit).toHaveBeenCalledWith(testExternalUserId);
+
+      // Old row deactivated locally, only after the new one was saved. No Graph DELETE.
+      expect(mockWebhookRepo.saveSubscription).toHaveBeenCalledWith(
+        expect.objectContaining({ subscriptionId: 'new-sub', userId: testInternalUserId }),
+      );
+      expect(mockWebhookRepo.deactivateSubscription).toHaveBeenCalledTimes(1);
+      expect(mockWebhookRepo.deactivateSubscription).toHaveBeenCalledWith('expired-sub');
+      expect(mockWebhookRepo.deactivateSubscription.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mockWebhookRepo.saveSubscription.mock.invocationCallOrder[0],
+      );
+      expect(mockedAxios.delete).not.toHaveBeenCalled();
+
+      expect(emitted(OutlookEventTypes.SUBSCRIPTION_RECREATED)).toEqual([
+        {
+          subscriptionId: 'expired-sub',
+          newSubscriptionId: 'new-sub',
+          userId: testInternalUserId,
+          reason: 'health_check_expired',
+        },
+      ]);
+      // nestjs-calendar-hub answers LIFECYCLE_MISSED { userId } with a delta reconcile.
+      expect(emitted(OutlookEventTypes.LIFECYCLE_MISSED)).toEqual([
+        { subscriptionId: 'expired-sub', userId: testInternalUserId, reason: 'health_check_expired' },
+      ]);
+      expect(completedPayload()).toEqual(
+        expect.objectContaining({
+          totalActive: 0,
+          totalExpiredActive: 1,
+          recoveredExpired: 1,
+          expiredDeactivated: 0,
+          expiredDeferred: 0,
+          failed: 0,
+        }),
+      );
+    });
+
+    it('token fails: leaves the rows untouched and counts a failure for the next run', async () => {
+      seedExpired([expiredRow()]);
+      mockMicrosoftUserRepo.findOne.mockResolvedValue(delegatedUser);
+      mockMicrosoftAuthService.getUserAccessToken.mockRejectedValue(new Error('token endpoint down'));
+
+      await service.verifySubscriptionHealth();
+
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+      expect(mockWebhookRepo.deactivateSubscription).not.toHaveBeenCalled();
+      expect(mockWebhookRepo.saveSubscription).not.toHaveBeenCalled();
+      expect(emitted(OutlookEventTypes.LIFECYCLE_MISSED)).toEqual([]);
+      expect(emitted(OutlookEventTypes.SUBSCRIPTION_RECREATED)).toEqual([]);
+      expect(completedPayload()).toEqual(
+        expect.objectContaining({ recoveredExpired: 0, expiredDeactivated: 0, failed: 1 }),
+      );
+    });
+
+    it('tenant-wide token outage: one token request per tenant, every row left untouched', async () => {
+      seedExpired([
+        expiredRow({ subscriptionId: 'exp-a', resource: `/users/${testMicrosoftUserId}/events`, tenantId: testTenantId }),
+        expiredRow({ subscriptionId: 'exp-b', userId: otherInternalUserId, resource: '/users/ms-b/events', tenantId: testTenantId }),
+      ]);
+      mockMicrosoftUserRepo.findOne.mockImplementation(({ where }: { where: { id: number } }) =>
+        Promise.resolve(
+          where.id === testInternalUserId
+            ? tenantUser
+            : { ...tenantUser, id: otherInternalUserId, externalUserId: 'ext-user-2', microsoftUserId: 'ms-b' },
+        ),
+      );
+      mockAppOnlyAuthService.getAccessToken.mockRejectedValue(new Error('AADSTS700027'));
+
+      await service.verifySubscriptionHealth();
+
+      expect(mockAppOnlyAuthService.getAccessToken).toHaveBeenCalledTimes(1);
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+      expect(mockWebhookRepo.deactivateSubscription).not.toHaveBeenCalled();
+      expect(completedPayload()).toEqual(expect.objectContaining({ recoveredExpired: 0, failed: 2 }));
+    });
+
+    it('tenant-mapped user: recreates through the app-only path with the tenant token', async () => {
+      seedExpired([
+        expiredRow({
+          resource: `/users/${testMicrosoftUserId}/events`,
+          tenantId: testTenantId,
+          microsoftUserId: testMicrosoftUserId,
+        }),
+      ]);
+      mockMicrosoftUserRepo.findOne.mockResolvedValue(tenantUser);
+      mockedAxios.post.mockResolvedValueOnce(graphCreated(`/users/${testMicrosoftUserId}/events`));
+
+      await service.verifySubscriptionHealth();
+
+      expect(mockAppOnlyAuthService.getAccessToken).toHaveBeenCalledWith(testTenantId);
+      expect(mockMicrosoftAuthService.getUserAccessToken).not.toHaveBeenCalled();
+      expect(mockedAxios.post).toHaveBeenCalledWith(
+        'https://graph.microsoft.com/v1.0/subscriptions',
+        expect.objectContaining({ resource: `/users/${testMicrosoftUserId}/events` }),
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: `Bearer ${testAccessToken}` }),
+        }),
+      );
+      expect(mockWebhookRepo.saveSubscription).toHaveBeenCalledWith(
+        expect.objectContaining({ subscriptionId: 'new-sub', tenantId: testTenantId }),
+      );
+      expect(mockWebhookRepo.deactivateSubscription).toHaveBeenCalledWith('expired-sub');
+      expect(mockedAxios.delete).not.toHaveBeenCalled();
+      expect(emitted(OutlookEventTypes.LIFECYCLE_MISSED)).toHaveLength(1);
+      expect(completedPayload()).toEqual(expect.objectContaining({ recoveredExpired: 1, failed: 0 }));
+    });
+
+    it('excludes CORRUPTED delegated users from the expired query (tenant-mapped users never excluded)', async () => {
+      corruptedQb.getRawMany.mockResolvedValue([{ id: '77' }]);
+      seedExpired([]);
+
+      await service.verifySubscriptionHealth();
+
+      expect(corruptedQb.where).toHaveBeenCalledWith('u.status = :status', { status: 'CORRUPTED' });
+      expect(corruptedQb.andWhere).toHaveBeenCalledWith('(u.tenant_id IS NULL OR u.microsoft_user_id IS NULL)');
+      expect(mockWebhookRepo.findExpiredActiveSubscriptions).toHaveBeenCalledWith([77]);
+      expect(mockWebhookRepo.findActiveSubscriptions).toHaveBeenCalledWith([77]);
+    });
+
+    it.each([
+      ['inactive', { ...delegatedUser, isActive: false }],
+      ['missing', null],
+    ])('%s user: deactivates the expired rows without recreating', async (_label, userRow) => {
+      seedExpired([expiredRow()]);
+      mockMicrosoftUserRepo.findOne.mockResolvedValue(userRow);
+
+      await service.verifySubscriptionHealth();
+
+      expect(mockWebhookRepo.deactivateSubscription).toHaveBeenCalledWith('expired-sub');
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+      expect(mockMicrosoftAuthService.getUserAccessToken).not.toHaveBeenCalled();
+      expect(emitted(OutlookEventTypes.LIFECYCLE_MISSED)).toEqual([]);
+      expect(completedPayload()).toEqual(
+        expect.objectContaining({ recoveredExpired: 0, expiredDeactivated: 1, failed: 0 }),
+      );
+    });
+
+    it('create fails at Graph: rows stay active for the next run and RECREATION_FAILED is emitted', async () => {
+      seedExpired([expiredRow()]);
+      mockMicrosoftUserRepo.findOne.mockResolvedValue(delegatedUser);
+      mockedAxios.post.mockRejectedValueOnce(createAxiosError(403, { error: { code: 'Forbidden' } }));
+
+      await service.verifySubscriptionHealth();
+
+      expect(mockWebhookRepo.deactivateSubscription).not.toHaveBeenCalled();
+      expect(emitted(OutlookEventTypes.SUBSCRIPTION_RECREATION_FAILED)).toEqual([
+        expect.objectContaining({
+          subscriptionId: 'expired-sub',
+          userId: testInternalUserId,
+          reason: 'health_check_expired',
+        }),
+      ]);
+      expect(emitted(OutlookEventTypes.LIFECYCLE_MISSED)).toEqual([]);
+      expect(completedPayload()).toEqual(expect.objectContaining({ recoveredExpired: 0, failed: 1 }));
+    });
+
+    it('skips a user whose recovery lock another instance holds', async () => {
+      const lockStore = new InMemoryOutlookLockStore();
+      await lockStore.acquireLock(`expired-sub-recovery:${testInternalUserId}`, 60_000);
+      seedExpired([expiredRow()]);
+      mockMicrosoftUserRepo.findOne.mockResolvedValue(delegatedUser);
+
+      await buildServiceWithLock(lockStore).verifySubscriptionHealth();
+
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+      expect(mockWebhookRepo.deactivateSubscription).not.toHaveBeenCalled();
+      expect(completedPayload()).toEqual(
+        expect.objectContaining({ recoveredExpired: 0, failed: 0, expiredDeferred: 0 }),
+      );
+    });
+
+    it('releases the recovery lock after the user is processed', async () => {
+      const lockStore = new InMemoryOutlookLockStore();
+      seedExpired([expiredRow()]);
+      mockMicrosoftUserRepo.findOne.mockResolvedValue(delegatedUser);
+      mockedAxios.post.mockResolvedValueOnce(graphCreated('/me/events'));
+
+      await buildServiceWithLock(lockStore).verifySubscriptionHealth();
+
+      expect(completedPayload()).toEqual(expect.objectContaining({ recoveredExpired: 1 }));
+      await expect(
+        lockStore.acquireLock(`expired-sub-recovery:${testInternalUserId}`, 60_000),
+      ).resolves.not.toBeNull();
+    });
+
+    it('re-check: a user who already has a live subscription is not recreated; leftovers are dropped', async () => {
+      const expired = expiredRow();
+      const live = expiredRow({
+        id: 11,
+        subscriptionId: 'live-sub',
+        expirationDateTime: new Date(Date.now() + 48 * HOUR_MS),
+      });
+      mockWebhookRepo.findExpiredActiveSubscriptions.mockResolvedValue([expired]);
+      // Another instance (or a reconnect) created live-sub after this run loaded its list.
+      mockWebhookRepo.findAllActiveByUserId.mockResolvedValue([expired, live]);
+      mockMicrosoftUserRepo.findOne.mockResolvedValue(delegatedUser);
+
+      await service.verifySubscriptionHealth();
+
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+      expect(mockWebhookRepo.deactivateSubscription).toHaveBeenCalledTimes(1);
+      expect(mockWebhookRepo.deactivateSubscription).toHaveBeenCalledWith('expired-sub');
+      expect(emitted(OutlookEventTypes.LIFECYCLE_MISSED)).toEqual([]);
+      expect(completedPayload()).toEqual(expect.objectContaining({ recoveredExpired: 0, failed: 0 }));
+    });
+
+    it('leaves expired email subscriptions alone (only calendar subscriptions are recreated)', async () => {
+      seedExpired([expiredRow({ subscriptionId: 'expired-email', resource: '/me/messages' })]);
+      mockMicrosoftUserRepo.findOne.mockResolvedValue(delegatedUser);
+
+      await service.verifySubscriptionHealth();
+
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+      expect(mockWebhookRepo.deactivateSubscription).not.toHaveBeenCalled();
+      expect(completedPayload()).toEqual(
+        expect.objectContaining({ totalExpiredActive: 1, recoveredExpired: 0, failed: 0 }),
+      );
+    });
+
+    it('caps the users attempted per run and reports the rest as deferred', async () => {
+      Logger.overrideLogger(false);
+      try {
+        const total = 502;
+        const rows = Array.from({ length: total }, (_, i) =>
+          expiredRow({ id: 1000 + i, subscriptionId: `expired-${i + 1}`, userId: i + 1 }),
+        );
+        seedExpired(rows);
+        mockMicrosoftUserRepo.findOne.mockImplementation(({ where }: { where: { id: number } }) =>
+          Promise.resolve({ ...delegatedUser, id: where.id, externalUserId: `ext-${where.id}` }),
+        );
+        mockUserIdConverter.externalToInternal.mockImplementation((externalUserId: string) =>
+          Promise.resolve(Number(externalUserId.slice('ext-'.length))),
+        );
+        let seq = 0;
+        mockedAxios.post.mockImplementation(() => {
+          seq += 1;
+          return Promise.resolve(graphCreated('/me/events', `new-${seq}`));
+        });
+
+        await service.verifySubscriptionHealth();
+
+        expect(mockedAxios.post).toHaveBeenCalledTimes(500);
+        expect(completedPayload()).toEqual(
+          expect.objectContaining({ recoveredExpired: 500, expiredDeferred: 2, failed: 0 }),
+        );
+      } finally {
+        Logger.overrideLogger(true);
+      }
     });
   });
 });

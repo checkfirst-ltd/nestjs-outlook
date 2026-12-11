@@ -1,14 +1,19 @@
 ---
 dep:
   type: reference
-  audience: [app-developer, ai-agent]
+  audience:
+    - app-developer
+    - ai-agent
   owner: "@checkfirst-ltd"
   created: 2026-06-23
-  last_verified: 2026-06-23T12:00:00+03:00
+  last_verified: 2026-12-11T16:51:52.584+02:00
   confidence: high
   depends_on:
     - src/enums/event-types.enum.ts
-  tags: [events, enum, event-emitter]
+  tags:
+    - events
+    - enum
+    - event-emitter
   links:
     - target: ../how-to/handle-outlook-events.md
       rel: NEXT
@@ -52,14 +57,14 @@ with `@OnEvent(OutlookEventTypes.X)`. Exported from `@checkfirst/nestjs-outlook`
 |--------|-----------|------------|
 | `LIFECYCLE_REAUTHORIZATION_REQUIRED` | `outlook.lifecycle.reauthorization_required` | Graph signals reauthorization is required. |
 | `LIFECYCLE_SUBSCRIPTION_REMOVED` | `outlook.lifecycle.subscription_removed` | Graph reports a subscription was removed. |
-| `LIFECYCLE_MISSED` | `outlook.lifecycle.missed` | A lifecycle notification was missed. |
+| `LIFECYCLE_MISSED` | `outlook.lifecycle.missed` | Notifications may have been missed and a delta sync should catch up. Payload includes `userId` (internal). The health check emits it with `reason: 'health_check_stale'` (no notifications for 24 h) or `reason: 'health_check_expired'` (an expired subscription was recreated). |
 
 ## Subscription events
 
 | Member | Event name | Fires when |
 |--------|-----------|------------|
-| `SUBSCRIPTION_RECREATED` | `outlook.subscription.recreated` | A subscription is recreated. |
-| `SUBSCRIPTION_RECREATION_FAILED` | `outlook.subscription.recreation_failed` | Recreating a subscription fails. |
+| `SUBSCRIPTION_RECREATED` | `outlook.subscription.recreated` | A subscription is recreated. Payload: `{ subscriptionId, userId, reason }`, where `reason` is one of `renewal_404`, `health_check_404`, `health_check_expired` (`SubscriptionRecreatedReason`) or `subscription_removed`. `health_check_expired` also carries `newSubscriptionId`. |
+| `SUBSCRIPTION_RECREATION_FAILED` | `outlook.subscription.recreation_failed` | Recreating a subscription fails. Same `reason` values, plus `error`. |
 | `SUBSCRIPTION_AUTH_FAILED` | `outlook.subscription.auth_failed` | Subscription auth fails. |
 | `SUBSCRIPTION_CREATION_FAILED` | `outlook.subscription.creation_failed` | Creating a subscription fails. |
 
@@ -67,7 +72,7 @@ with `@OnEvent(OutlookEventTypes.X)`. Exported from `@checkfirst/nestjs-outlook`
 
 | Member | Event name | Fires when |
 |--------|-----------|------------|
-| `HEALTH_CHECK_COMPLETED` | `outlook.cron.health_check.completed` | The health-check cron finishes. |
+| `HEALTH_CHECK_COMPLETED` | `outlook.cron.health_check.completed` | The health-check cron finishes. Payload: `correlationId`, `totalActive`, `totalExpiredActive`, `corruptedUsersExcluded`, `verified`, `recreated`, `renewed`, `staleDetected`, `failed`, `recoveredExpired`, `expiredDeactivated`, `expiredDeferred`. |
 | `RETRY_FAILED_SUBSCRIPTIONS_COMPLETED` | `outlook.cron.retry_failed_subscriptions.completed` | The retry-failed-subscriptions cron finishes. |
 
 ## Security events
