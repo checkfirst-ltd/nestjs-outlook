@@ -717,6 +717,44 @@ describe('MicrosoftSubscriptionService - App-Only Methods', () => {
         }),
       );
     });
+
+    it('recreates a tenant-mapped user through the app-only path after a renewal 404', async () => {
+      mockMicrosoftUserRepo.findOne.mockResolvedValue({
+        id: testInternalUserId,
+        externalUserId: testExternalUserId,
+        isActive: true,
+        microsoftUserId: testMicrosoftUserId,
+        tenant: { tenantId: testTenantId },
+      });
+      mockedAxios.patch.mockRejectedValueOnce(createAxiosError(404));
+      mockedAxios.post.mockResolvedValueOnce({
+        data: {
+          id: 'recreated-sub',
+          resource: `/users/${testMicrosoftUserId}/events`,
+          changeType: 'created,updated,deleted',
+          clientState: 'cs',
+          notificationUrl: 'https://api.example.com/api/v1/calendar/webhook/notification',
+          expirationDateTime: newExpiration,
+        },
+      });
+
+      await service.renewWebhookSubscription(testSubscriptionId, testInternalUserId);
+
+      // App-only create: /users/{id}/events with the tenant token, never a delegated token.
+      expect(mockedAxios.post).toHaveBeenCalledWith(
+        'https://graph.microsoft.com/v1.0/subscriptions',
+        expect.objectContaining({ resource: `/users/${testMicrosoftUserId}/events` }),
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: `Bearer ${testAccessToken}` }),
+        }),
+      );
+      expect(mockMicrosoftAuthService.getUserAccessToken).not.toHaveBeenCalled();
+      expect(mockEventEmitter.emit).toHaveBeenCalledWith(OutlookEventTypes.SUBSCRIPTION_RECREATED, {
+        subscriptionId: testSubscriptionId,
+        userId: testInternalUserId,
+        reason: 'renewal_404',
+      });
+    });
   });
 
   // Production incident (Dec 2026): a token outage longer than the 72 h subscription lifetime

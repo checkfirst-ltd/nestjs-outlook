@@ -2082,9 +2082,9 @@ export class MicrosoftSubscriptionService {
   }
 
   /**
-   * Deactivate locally and attempt re-create. Emits SUBSCRIPTION_RECREATED or
-   * SUBSCRIPTION_RECREATION_FAILED. Used by both the renewal 404 handler and the
-   * health-check batch response handler.
+   * Deactivate locally and attempt re-create through the user's auth mode. Emits
+   * SUBSCRIPTION_RECREATED or SUBSCRIPTION_RECREATION_FAILED. Used by both the renewal 404
+   * handler and the health-check batch response handler.
    */
   private async handleSubscriptionNotFoundAtMicrosoft(
     subscriptionId: string,
@@ -2099,8 +2099,14 @@ export class MicrosoftSubscriptionService {
     await this.webhookSubscriptionRepository.deactivateSubscription(subscriptionId);
 
     try {
-      const externalUserId = await this.userIdConverter.internalToExternal(internalUserId);
-      await this.createWebhookSubscription(externalUserId);
+      const user = await this.microsoftUserRepository.findOne({
+        where: { id: internalUserId },
+        relations: ['tenant'],
+      });
+      if (!user) {
+        throw new Error(`Microsoft user ${internalUserId} not found`);
+      }
+      await this.recreateCalendarSubscription(user);
 
       this.logger.log(
         `[${correlationId}] Successfully re-created subscription for user ${internalUserId} after 404`

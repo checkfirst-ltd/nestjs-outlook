@@ -34,7 +34,7 @@ them on a schedule.
 |--------|-----------|---------|-------|
 | `createWebhookSubscription` | `(externalUserId: string, options?: CreateWebhookSubscriptionOptions)` | `Promise<Subscription>` | Creates a delegated (`/me/events`) Graph subscription and stores it with a generated `clientState`. Removes any existing calendar subscription for the user first (see invariant below), except the ids in `options.preserveSubscriptionIds`. |
 | `createAppOnlyWebhookSubscription` | `(options: AppOnlySubscriptionOptions)` | `Promise<Subscription>` | Creates a tenant-wide app-only (`/users/{id}/events`) subscription. Removes any existing calendar subscription for the user first (see invariant below), except the ids in `options.preserveSubscriptionIds`. |
-| `renewWebhookSubscription` | `(subscriptionId: string, internalUserId: number)` | `Promise<Subscription>` | Renews an existing subscription; recreates it on `404`. |
+| `renewWebhookSubscription` | `(subscriptionId: string, internalUserId: number)` | `Promise<Subscription>` | Renews an existing subscription; on `404` recreates it through the user's auth mode (app-only for a tenant-mapped user, delegated otherwise). |
 | `deleteSubscription` | `(subscriptionId: string, accessToken: string)` | `Promise<void>` | Deletes a single subscription at Graph. |
 | `deleteWebhookSubscription` | `(...)` | `Promise<void>` | Deletes a subscription at Graph and in the local DB. |
 | `deleteAllWebhookSubscriptions` | `(userId: string \| number)` | `Promise<BulkSubscriptionDeleteResult>` | Removes all subscriptions for a user (Graph + DB). |
