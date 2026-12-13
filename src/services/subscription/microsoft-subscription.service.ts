@@ -11,12 +11,13 @@ import { AppOnlyAuthService } from '../auth/app-only-auth.service';
 import { OutlookWebhookSubscriptionRepository } from '../../repositories/outlook-webhook-subscription.repository';
 import { OutlookWebhookSubscription } from '../../entities/outlook-webhook-subscription.entity';
 import { MicrosoftUser } from '../../entities/microsoft-user.entity';
-import { MICROSOFT_CONFIG } from '../../constants';
+import { MICROSOFT_CONFIG, OUTLOOK_LOCK_STORE } from '../../constants';
 import { MicrosoftOutlookConfig } from '../../interfaces/config/outlook-config.interface';
 import { OutlookEventTypes } from '../../enums/event-types.enum';
 import { MicrosoftUserStatus } from '../../enums/microsoft-user-status.enum';
 import { UserIdConverterService } from '../shared/user-id-converter.service';
 import { GraphRateLimiterService } from '../shared/graph-rate-limiter.service';
+import { OutlookLockStore } from '../shared/outlook-lock.store';
 import { executeGraphApiCall } from '../../utils/outlook-api-executor.util';
 
 /**
@@ -97,7 +98,39 @@ export interface AppOnlySubscriptionOptions {
    * If not provided, will be resolved from externalUserId.
    */
   internalUserId?: number;
+
+  /**
+   * Optional: subscription ids the create must NOT remove from the user's existing calendar
+   * subscriptions. See {@link CreateWebhookSubscriptionOptions.preserveSubscriptionIds}.
+   */
+  preserveSubscriptionIds?: readonly string[];
 }
+
+/**
+ * Options for creating a delegated webhook subscription.
+ */
+export interface CreateWebhookSubscriptionOptions {
+  /**
+   * Subscription ids the create must NOT remove (at Microsoft or locally) when it clears the
+   * user's existing calendar subscriptions before creating the new one.
+   *
+   * The health check's expired-subscription recovery passes the expired rows it is replacing,
+   * so a failed create leaves them active for the next run to retry. It deactivates them itself
+   * only after the create succeeds.
+   */
+  preserveSubscriptionIds?: readonly string[];
+}
+
+/**
+ * The `reason` carried by {@link OutlookEventTypes.SUBSCRIPTION_RECREATED} and
+ * {@link OutlookEventTypes.SUBSCRIPTION_RECREATION_FAILED} when this service recreates a
+ * subscription:
+ * - `renewal_404`: a renewal found the subscription gone at Microsoft.
+ * - `health_check_404`: the health check found the subscription gone at Microsoft.
+ * - `health_check_expired`: the health check found a row still active after its expiry, for
+ *   example after a token outage longer than the 72 h subscription lifetime.
+ */
+export type SubscriptionRecreatedReason = 'renewal_404' | 'health_check_404' | 'health_check_expired';
 
 // ─── Health-check tuning constants ──────────────────────────────────
 /** Microsoft Graph batch API allows at most 20 inner requests per /$batch call. */
@@ -108,6 +141,18 @@ const HEALTH_CHECK_WINDOW_HOURS = 24;
 const FORCE_RENEWAL_WINDOW_HOURS = 12;
 /** A sub with no notifications in this window is treated as stale. */
 const STALE_NOTIFICATION_THRESHOLD_HOURS = 24;
+/**
+ * Max users one instance attempts to recover in one expired-subscription recovery pass. Bounds
+ * the run's length (each recreate is a token + Graph create + validation callback) after a long
+ * outage. Users past the cap are logged as deferred and picked up by the next 6-hourly run.
+ * Users skipped because another instance holds their lock do not count toward it.
+ */
+const EXPIRED_RECOVERY_MAX_USERS_PER_RUN = 500;
+/**
+ * TTL of the per-user expired-recovery lock. A recreate takes seconds; the TTL only bounds how
+ * long a crashed holder blocks the user.
+ */
+const EXPIRED_RECOVERY_LOCK_TTL_MS = 10 * 60 * 1000;
 
 /**
  * Per-pass counters for the health check. Helpers return a freshly-allocated
@@ -118,8 +163,48 @@ interface HealthCheckCounters {
   recreated: number;
   renewed: number;
   staleDetected: number;
+  /** Subs (verify pass) plus users (expired-recovery pass) that failed and will be retried. */
   failed: number;
+  /** Users whose expired-but-active subscriptions were recreated. */
+  recoveredExpired: number;
+  /** Users whose expired rows were deactivated because the user is missing or inactive. */
+  expiredDeactivated: number;
+  /** Users with expired rows left for the next run because the per-run cap was reached. */
+  expiredDeferred: number;
 }
+
+function emptyHealthCheckCounters(): HealthCheckCounters {
+  return {
+    verified: 0,
+    recreated: 0,
+    renewed: 0,
+    staleDetected: 0,
+    failed: 0,
+    recoveredExpired: 0,
+    expiredDeactivated: 0,
+    expiredDeferred: 0,
+  };
+}
+
+/** Fisher–Yates shuffle; returns the same array. */
+function shuffleInPlace<T>(items: T[]): T[] {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+  return items;
+}
+
+/** Outcome of the expired-subscription recovery for one user. */
+type ExpiredRecoveryOutcome =
+  /** Recreated, old rows deactivated, catch-up event emitted. */
+  | 'recovered'
+  /** Token or create failed (transient); rows left untouched for the next run. */
+  | 'failed'
+  /** User missing or inactive (permanent); rows deactivated without a recreate. */
+  | 'deactivated'
+  /** Another instance holds the user's lock, or the user no longer needs recovery. */
+  | 'skipped';
 
 /**
  * Centralized service for managing Microsoft Graph API subscriptions
@@ -146,6 +231,12 @@ export class MicrosoftSubscriptionService {
     private readonly microsoftUserRepository: Repository<MicrosoftUser>,
     private readonly userIdConverter: UserIdConverterService,
     private readonly rateLimiter: GraphRateLimiterService,
+    // Per-user single-flight for the health check's expired-subscription recovery, shared
+    // across instances when the Redis backend is configured. Optional so hand-built instances
+    // keep working; without it the recovery relies on its in-step re-check alone.
+    @Optional()
+    @Inject(OUTLOOK_LOCK_STORE)
+    private readonly lockStore: OutlookLockStore | null = null,
   ) {}
 
   // ─── Microsoft Graph API subscription queries ───────────────────────
@@ -374,14 +465,19 @@ export class MicrosoftSubscriptionService {
    *
    * @param internalUserId - Internal MicrosoftUser id shared by all of the user's subs.
    * @param correlationId - Correlation id from the calling create flow, for log tracing.
+   * @param preserveSubscriptionIds - Subscriptions to leave alone; the caller handles them.
    */
   private async removeExistingCalendarSubscriptionsForUser(
     internalUserId: number,
     correlationId: string,
+    preserveSubscriptionIds: readonly string[] = [],
   ): Promise<void> {
     try {
+      const preserved = new Set(preserveSubscriptionIds);
       const active = await this.webhookSubscriptionRepository.findAllActiveByUserId(internalUserId);
-      const staleCalendarSubs = active.filter((sub) => this.isCalendarResource(sub.resource));
+      const staleCalendarSubs = active.filter(
+        (sub) => this.isCalendarResource(sub.resource) && !preserved.has(sub.subscriptionId),
+      );
 
       if (staleCalendarSubs.length === 0) {
         return;
@@ -452,10 +548,12 @@ export class MicrosoftSubscriptionService {
   /**
    * Creates a webhook subscription to receive notifications for calendar events
    * @param externalUserId - External user ID
+   * @param options - Optional create options (see {@link CreateWebhookSubscriptionOptions})
    * @returns The created subscription data
    */
   async createWebhookSubscription(
     externalUserId: string,
+    options?: CreateWebhookSubscriptionOptions,
   ): Promise<Subscription> {
     // Convert external user ID to internal database ID
     const internalUserId = await this.userIdConverter.externalToInternal(externalUserId, {cache: false});
@@ -465,7 +563,11 @@ export class MicrosoftSubscriptionService {
 
     // Drop any existing calendar subscription for this user (e.g. an app-only sub from a
     // prior tenant mapping) so the mailbox isn't double-subscribed. Best-effort, never throws.
-    await this.removeExistingCalendarSubscriptionsForUser(internalUserId, correlationId);
+    await this.removeExistingCalendarSubscriptionsForUser(
+      internalUserId,
+      correlationId,
+      options?.preserveSubscriptionIds,
+    );
 
     try {
       // Get a valid access token for this user
@@ -1303,12 +1405,16 @@ export class MicrosoftSubscriptionService {
    * Scheduled job that verifies active subscriptions still exist at Microsoft
    * and detects stale subscriptions that stopped receiving notifications.
    *
-   * Runs every 6 hours. Work is split into two passes:
+   * Runs every 6 hours. Work is split into three passes:
    * 1. Stale-notification pass (in-memory, no Graph calls) — emits LIFECYCLE_MISSED
    *    for any sub whose lastNotificationAt is older than 24 h.
    * 2. Graph-verify pass (only subs expiring within 24 h) — grouped by user, batched
    *    via /$batch (20 per call), rate-limited per user. Handles 404 re-creation and
    *    "<12 h to expiry" forced renewal.
+   * 3. Expired-recovery pass — rows still active after their expiry (renewals failed for
+   *    longer than the 72 h lifetime, e.g. a token outage) are invisible to passes 1 and 2.
+   *    Recreates them per user once a token works again, then emits LIFECYCLE_MISSED so the
+   *    consumer's delta reconcile catches up. See {@link recoverExpiredSubscriptions}.
    */
   @Cron('0 */6 * * *')
   async verifySubscriptionHealth(): Promise<void> {
@@ -1335,11 +1441,13 @@ export class MicrosoftSubscriptionService {
         );
       }
 
-      const activeSubs = await this.webhookSubscriptionRepository.findActiveSubscriptions(
-        corruptedUserIds.length > 0 ? corruptedUserIds : undefined
-      );
+      const excludeUserIds = corruptedUserIds.length > 0 ? corruptedUserIds : undefined;
+      const activeSubs = await this.webhookSubscriptionRepository.findActiveSubscriptions(excludeUserIds);
+      // Same CORRUPTED exclusion as the active query: a CORRUPTED delegated user can't get a
+      // token until they re-authenticate, and re-auth creates a fresh subscription anyway.
+      const expiredSubs = await this.webhookSubscriptionRepository.findExpiredActiveSubscriptions(excludeUserIds);
 
-      if (activeSubs.length === 0) {
+      if (activeSubs.length === 0 && expiredSubs.length === 0) {
         this.logger.debug(`[${correlationId}] No active subscriptions to verify`);
         return;
       }
@@ -1347,10 +1455,10 @@ export class MicrosoftSubscriptionService {
       const expiringSoon = this.filterExpiringSoon(activeSubs, HEALTH_CHECK_WINDOW_HOURS);
 
       this.logger.log(
-        `[${correlationId}] Health check: ${activeSubs.length} active, ${expiringSoon.length} expiring within ${HEALTH_CHECK_WINDOW_HOURS}h`
+        `[${correlationId}] Health check: ${activeSubs.length} active, ${expiringSoon.length} expiring within ${HEALTH_CHECK_WINDOW_HOURS}h, ${expiredSubs.length} expired but still active`
       );
 
-      const counters: HealthCheckCounters = { verified: 0, recreated: 0, renewed: 0, staleDetected: 0, failed: 0 };
+      const counters = emptyHealthCheckCounters();
 
       counters.staleDetected = this.detectStaleSubscriptions(activeSubs, correlationId);
 
@@ -1365,13 +1473,24 @@ export class MicrosoftSubscriptionService {
         }
       }
 
+      // Last, so renewals of still-live subscriptions are not queued behind a large recovery.
+      if (expiredSubs.length > 0) {
+        const recovery = await this.recoverExpiredSubscriptions(expiredSubs, correlationId);
+        counters.recoveredExpired = recovery.recoveredExpired;
+        counters.expiredDeactivated = recovery.expiredDeactivated;
+        counters.expiredDeferred = recovery.expiredDeferred;
+        counters.failed += recovery.failed;
+      }
+
+      // New fields are appended so parsers of the existing prefix keep working.
       this.logger.log(
-        `[${correlationId}] Health check complete: ${counters.verified} verified, ${counters.recreated} recreated, ${counters.renewed} renewed, ${counters.staleDetected} stale-detected, ${counters.failed} failed`
+        `[${correlationId}] Health check complete: ${counters.verified} verified, ${counters.recreated} recreated, ${counters.renewed} renewed, ${counters.staleDetected} stale-detected, ${counters.failed} failed, ${counters.recoveredExpired} recovered-expired, ${counters.expiredDeactivated} expired-deactivated, ${counters.expiredDeferred} expired-deferred`
       );
 
       this.eventEmitter.emit(OutlookEventTypes.HEALTH_CHECK_COMPLETED, {
         correlationId,
         totalActive: activeSubs.length,
+        totalExpiredActive: expiredSubs.length,
         corruptedUsersExcluded: corruptedUserIds.length,
         ...counters,
       });
@@ -1519,7 +1638,7 @@ export class MicrosoftSubscriptionService {
     userSubs: OutlookWebhookSubscription[],
     correlationId: string,
   ): Promise<HealthCheckCounters> {
-    const totals: HealthCheckCounters = { verified: 0, recreated: 0, renewed: 0, staleDetected: 0, failed: 0 };
+    const totals = emptyHealthCheckCounters();
 
     let externalUserId: string;
     let accessToken: string;
@@ -1562,7 +1681,7 @@ export class MicrosoftSubscriptionService {
     accessToken: string,
     correlationId: string,
   ): Promise<HealthCheckCounters> {
-    const totals: HealthCheckCounters = { verified: 0, recreated: 0, renewed: 0, staleDetected: 0, failed: 0 };
+    const totals = emptyHealthCheckCounters();
 
     await this.rateLimiter.acquirePermit(externalUserId);
 
@@ -1628,7 +1747,7 @@ export class MicrosoftSubscriptionService {
     item: BatchResponse<Subscription>,
     correlationId: string,
   ): Promise<HealthCheckCounters> {
-    const totals: HealthCheckCounters = { verified: 0, recreated: 0, renewed: 0, staleDetected: 0, failed: 0 };
+    const totals = emptyHealthCheckCounters();
 
     if (item.status === 200) {
       totals.verified = 1;
@@ -1682,14 +1801,295 @@ export class MicrosoftSubscriptionService {
   }
 
   /**
-   * Deactivate locally and attempt re-create. Emits SUBSCRIPTION_RECREATED or
-   * SUBSCRIPTION_RECREATION_FAILED. Used by both the renewal 404 handler and the
-   * health-check batch response handler.
+   * Expired-recovery pass. Rows still flagged active after their expiry never reach the
+   * stale-notification or Graph-verify passes (both read only unexpired rows), so without this
+   * pass a token outage longer than the 72 h subscription lifetime never heals.
+   *
+   * Calendar rows are grouped by user and recovered one user at a time (see
+   * {@link recoverExpiredSubscriptionsForUser}). Non-calendar rows (email) are only counted:
+   * this pass recreates calendar subscriptions and nothing else.
+   *
+   * Bounded per run: at most {@link EXPIRED_RECOVERY_MAX_USERS_PER_RUN} users get a token or
+   * Graph attempt, and the rest are logged as deferred to the next run. A failed app-only token
+   * is remembered for the rest of the run, so a tenant-wide outage costs one token request per
+   * tenant rather than one per user.
+   */
+  private async recoverExpiredSubscriptions(
+    expiredSubs: OutlookWebhookSubscription[],
+    correlationId: string,
+  ): Promise<HealthCheckCounters> {
+    const totals = emptyHealthCheckCounters();
+
+    const calendarSubs = expiredSubs.filter((sub) => this.isCalendarResource(sub.resource));
+    const nonCalendarCount = expiredSubs.length - calendarSubs.length;
+    if (nonCalendarCount > 0) {
+      this.logger.warn(
+        `[${correlationId}] ${nonCalendarCount} expired non-calendar subscription(s) left untouched; ` +
+        `the expired-recovery pass only recreates calendar subscriptions`
+      );
+    }
+
+    const byUser = this.groupByUserId(calendarSubs);
+    // Every registration of the module on every instance starts this cron at the same moment.
+    // A shuffled order keeps them off the same user at the same time: fewer lock collisions with
+    // a shared (Redis) lock store, and a much smaller double-create window without one.
+    const userIds = shuffleInPlace([...byUser.keys()]);
+    const failedTenantTokens = new Map<string, string>();
+    let attempted = 0;
+    let skipped = 0;
+    let visited = 0;
+
+    for (const userId of userIds) {
+      if (attempted >= EXPIRED_RECOVERY_MAX_USERS_PER_RUN) break;
+      visited++;
+
+      const outcome = await this.recoverExpiredSubscriptionsForUser(userId, failedTenantTokens, correlationId);
+      switch (outcome) {
+        case 'recovered':
+          totals.recoveredExpired++;
+          attempted++;
+          break;
+        case 'failed':
+          totals.failed++;
+          attempted++;
+          break;
+        case 'deactivated':
+          totals.expiredDeactivated++;
+          break;
+        case 'skipped':
+          skipped++;
+          break;
+      }
+    }
+
+    totals.expiredDeferred = byUser.size - visited;
+
+    this.logger.log(
+      `[${correlationId}] Expired-subscription recovery: ${byUser.size} user(s) with expired calendar subscriptions, ` +
+      `${totals.recoveredExpired} recovered, ${totals.failed} failed (left for retry), ` +
+      `${totals.expiredDeactivated} deactivated (user missing or inactive), ${skipped} skipped (locked or already live), ` +
+      `${totals.expiredDeferred} deferred to the next run (cap ${EXPIRED_RECOVERY_MAX_USERS_PER_RUN} per run), ` +
+      `lock=${this.lockStore?.kind ?? 'none'}`
+    );
+
+    return totals;
+  }
+
+  /**
+   * Recover one user's expired-but-active calendar subscriptions.
+   *
+   * Safe to run on several instances at once and during an outage:
+   * - A per-user lock (when a lock store is configured) lets only one instance work on a user.
+   *   Inside it the user's rows are re-read, so a user another instance already recovered (or
+   *   who reconnected) is skipped rather than subscribed twice.
+   * - The token is resolved before anything changes. If it fails, or the create fails, the rows
+   *   stay as they are and the next run retries. Rows are deactivated only after a successful
+   *   recreate, so a health check that runs mid-outage never loses the recovery.
+   * - Rows of a missing or inactive user are deactivated without a recreate, so they don't loop
+   *   every 6 hours (the same rule `renewWebhookSubscription` applies).
+   *
+   * After a recreate, emits SUBSCRIPTION_RECREATED and LIFECYCLE_MISSED. The consumer answers
+   * LIFECYCLE_MISSED with a delta reconcile from the stored delta link, which was not advanced
+   * during the outage, so changes missed while the subscription was dead are synced.
+   *
+   * @param failedTenantTokens - Tenants whose app-only token already failed in this run.
+   */
+  private async recoverExpiredSubscriptionsForUser(
+    userId: number,
+    failedTenantTokens: Map<string, string>,
+    correlationId: string,
+  ): Promise<ExpiredRecoveryOutcome> {
+    const lockKey = `expired-sub-recovery:${userId}`;
+    let lockToken: string | null = null;
+    if (this.lockStore) {
+      lockToken = await this.lockStore.acquireLock(lockKey, EXPIRED_RECOVERY_LOCK_TTL_MS);
+      if (!lockToken) {
+        this.logger.debug(
+          `[${correlationId}] Expired-recovery lock for user ${userId} is held elsewhere; skipping`
+        );
+        return 'skipped';
+      }
+    }
+
+    try {
+      // Re-read inside the lock: the list was loaded at the start of the run and another
+      // instance (or a reconnect) may have replaced these rows since.
+      const now = Date.now();
+      const current = (await this.webhookSubscriptionRepository.findAllActiveByUserId(userId))
+        .filter((sub) => this.isCalendarResource(sub.resource));
+      const stillExpired = current.filter((sub) => new Date(sub.expirationDateTime).getTime() <= now);
+      const live = current.filter((sub) => new Date(sub.expirationDateTime).getTime() > now);
+
+      if (stillExpired.length === 0) {
+        return 'skipped';
+      }
+      if (live.length > 0) {
+        // A live calendar subscription already replaced these rows: drop the leftovers.
+        this.logger.log(
+          `[${correlationId}] User ${userId} already has live subscription ${live[0].subscriptionId}; ` +
+          `deactivating ${stillExpired.length} expired leftover row(s)`
+        );
+        await this.deactivateExpiredRows(stillExpired, correlationId);
+        return 'skipped';
+      }
+
+      const user = await this.microsoftUserRepository.findOne({
+        where: { id: userId },
+        relations: ['tenant'],
+      });
+
+      if (!user || !user.isActive) {
+        this.logger.warn(
+          `[${correlationId}] User ${userId} not found or inactive. ` +
+          `Deactivating ${stillExpired.length} expired subscription(s) instead of recreating`
+        );
+        await this.deactivateExpiredRows(stillExpired, correlationId);
+        return 'deactivated';
+      }
+
+      const tenantId = user.tenant?.tenantId ?? null;
+      const tenantMapped = Boolean(tenantId && user.microsoftUserId);
+
+      if (tenantMapped && tenantId && failedTenantTokens.has(tenantId)) {
+        this.logger.warn(
+          `[${correlationId}] Skipping expired-subscription recovery for user ${userId}: app-only token for ` +
+          `tenant ${tenantId} already failed this run (${failedTenantTokens.get(tenantId)}). Rows left for the next run.`
+        );
+        return 'failed';
+      }
+
+      // Token first: during an outage nothing may change, so the next run can still recover.
+      let accessToken: string | null = null;
+      let tokenError = 'No access token available';
+      try {
+        accessToken = await this.resolveUserAccessToken(
+          tenantMapped ? { internalUserId: userId, tenantId } : { internalUserId: userId, cache: false },
+        );
+      } catch (error) {
+        tokenError = error instanceof Error ? error.message : 'Unknown error';
+      }
+      if (!accessToken) {
+        if (tenantMapped && tenantId) failedTenantTokens.set(tenantId, tokenError);
+        this.logger.warn(
+          `[${correlationId}] Token unavailable for user ${userId} (${tokenError}); ` +
+          `leaving ${stillExpired.length} expired subscription(s) for the next run`
+        );
+        return 'failed';
+      }
+
+      await this.rateLimiter.acquirePermit(user.externalUserId);
+
+      const expiredIds = stillExpired.map((sub) => sub.subscriptionId);
+      let created: Subscription;
+      try {
+        created = await this.recreateCalendarSubscription(user, expiredIds);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Unknown error';
+        this.logger.error(
+          `[${correlationId}] Failed to recreate expired subscription(s) for user ${userId}: ${message}. ` +
+          `Rows left for the next run.`
+        );
+        this.eventEmitter.emit(OutlookEventTypes.SUBSCRIPTION_RECREATION_FAILED, {
+          subscriptionId: expiredIds[0],
+          userId,
+          reason: 'health_check_expired' satisfies SubscriptionRecreatedReason,
+          error: message,
+        });
+        return 'failed';
+      }
+
+      // Gone at Microsoft already, so a local deactivation is all that's needed.
+      await this.deactivateExpiredRows(stillExpired, correlationId);
+
+      this.logger.log(
+        `[${correlationId}] Recovered expired subscription(s) ${expiredIds.join(', ')} for user ${userId} ` +
+        `with new subscription ${created.id ?? 'unknown'}`
+      );
+      this.eventEmitter.emit(OutlookEventTypes.SUBSCRIPTION_RECREATED, {
+        subscriptionId: expiredIds[0],
+        newSubscriptionId: created.id,
+        userId,
+        reason: 'health_check_expired' satisfies SubscriptionRecreatedReason,
+      });
+      // Catch-up: the consumer's delta reconcile picks up changes made while the subscription was dead.
+      this.eventEmitter.emit(OutlookEventTypes.LIFECYCLE_MISSED, {
+        subscriptionId: expiredIds[0],
+        userId,
+        reason: 'health_check_expired',
+      });
+      return 'recovered';
+    } catch (error) {
+      // Unexpected (e.g. a DB error): leave the rows alone so the next run retries.
+      this.logger.error(
+        `[${correlationId}] Expired-subscription recovery for user ${userId} failed: ${
+          error instanceof Error ? error.message : 'Unknown error'
+        }`
+      );
+      return 'failed';
+    } finally {
+      if (this.lockStore && lockToken) {
+        await this.lockStore.releaseLock(lockKey, lockToken);
+      }
+    }
+  }
+
+  /**
+   * Deactivate expired rows locally (no Graph call: an expired subscription is already gone at
+   * Microsoft). A failed update is logged and left for the next run, which sees the row next to
+   * the live replacement and drops it.
+   */
+  private async deactivateExpiredRows(
+    rows: OutlookWebhookSubscription[],
+    correlationId: string,
+  ): Promise<void> {
+    for (const row of rows) {
+      try {
+        await this.webhookSubscriptionRepository.deactivateSubscription(row.subscriptionId);
+      } catch (error) {
+        this.logger.warn(
+          `[${correlationId}] Failed to deactivate expired subscription ${row.subscriptionId}: ${
+            error instanceof Error ? error.message : 'Unknown error'
+          }`
+        );
+      }
+    }
+  }
+
+  /**
+   * Create a fresh calendar subscription through the path matching the user's auth mode:
+   * app-only (`/users/{id}/events`) for a tenant-mapped user (tenant AND microsoftUserId, as in
+   * resolveGraphAuth), delegated (`/me/events`) otherwise. A tenant-mapped user has no usable
+   * delegated token, so the delegated create can't work for them.
+   *
+   * Both creates first remove the user's other calendar subscriptions, except
+   * `preserveSubscriptionIds`.
+   */
+  private async recreateCalendarSubscription(
+    user: MicrosoftUser,
+    preserveSubscriptionIds: readonly string[] = [],
+  ): Promise<Subscription> {
+    const tenantId = user.tenant?.tenantId;
+    if (tenantId && user.microsoftUserId) {
+      return this.createAppOnlyWebhookSubscription({
+        tenantId,
+        microsoftUserId: user.microsoftUserId,
+        externalUserId: user.externalUserId,
+        internalUserId: user.id,
+        preserveSubscriptionIds,
+      });
+    }
+    return this.createWebhookSubscription(user.externalUserId, { preserveSubscriptionIds });
+  }
+
+  /**
+   * Deactivate locally and attempt re-create through the user's auth mode. Emits
+   * SUBSCRIPTION_RECREATED or SUBSCRIPTION_RECREATION_FAILED. Used by both the renewal 404
+   * handler and the health-check batch response handler.
    */
   private async handleSubscriptionNotFoundAtMicrosoft(
     subscriptionId: string,
     internalUserId: number,
-    reason: 'renewal_404' | 'health_check_404',
+    reason: SubscriptionRecreatedReason,
     correlationId: string,
   ): Promise<'recreated' | 'failed'> {
     this.logger.warn(
@@ -1699,8 +2099,14 @@ export class MicrosoftSubscriptionService {
     await this.webhookSubscriptionRepository.deactivateSubscription(subscriptionId);
 
     try {
-      const externalUserId = await this.userIdConverter.internalToExternal(internalUserId);
-      await this.createWebhookSubscription(externalUserId);
+      const user = await this.microsoftUserRepository.findOne({
+        where: { id: internalUserId },
+        relations: ['tenant'],
+      });
+      if (!user) {
+        throw new Error(`Microsoft user ${internalUserId} not found`);
+      }
+      await this.recreateCalendarSubscription(user);
 
       this.logger.log(
         `[${correlationId}] Successfully re-created subscription for user ${internalUserId} after 404`
@@ -1763,7 +2169,11 @@ export class MicrosoftSubscriptionService {
 
       // Drop any existing calendar subscription for this user (e.g. a delegated /me/events
       // sub) so the mailbox isn't double-subscribed after joining the tenant. Best-effort.
-      await this.removeExistingCalendarSubscriptionsForUser(internalUserId, correlationId);
+      await this.removeExistingCalendarSubscriptionsForUser(
+        internalUserId,
+        correlationId,
+        options.preserveSubscriptionIds,
+      );
 
       // Get app-only access token for the tenant
       const accessToken = await this.appOnlyAuthService.getAccessToken(tenantId);

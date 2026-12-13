@@ -9,6 +9,8 @@ import {
   uninstallChaosTimers,
   drain,
 } from '../../mock/chaos';
+import { OutlookEventTypes } from '../../enums/event-types.enum';
+import { MicrosoftUserStatus } from '../../enums/microsoft-user-status.enum';
 
 jest.mock('axios');
 const mockedAxios = axios as jest.Mocked<typeof axios> as unknown as AxiosMockLike;
@@ -217,6 +219,116 @@ describe.each(MODES)(
       }
 
       console.log(world.metrics.report(`sub-create planned-fail ${mode.label} seed=${SEED}`));
+    });
+
+    // Production incident (Dec 2026): token outage past the 72 h subscription lifetime, so every
+    // subscription expired and stayed isActive=true. Two replicas run the 6-hourly health check
+    // at the same moment (as every ECS task does), over one Graph, one DB and one lock store.
+    it('outage longer than 72 h, then recovery: two replicas heal every user exactly once', async () => {
+      const seed = (
+        prefix: string,
+        n: number,
+        extra: Partial<SeedUser> = {},
+      ): SeedUser[] =>
+        Array.from({ length: n }, (_, i) => ({
+          externalUserId: `${mode.label}-${prefix}-${i}`,
+          email: `${mode.label}-${prefix}-${i}@contoso.com`,
+          kind: mode.seedKind,
+          // Expired during the outage, so already gone at Microsoft.
+          sub: { mode: mode.label, expired: true, presentAtGraph: false },
+          ...extra,
+        }));
+      const healthy = seed('outage', 40);
+      const inactive = seed('inactive', 2, { isActive: false });
+      // CORRUPTED is excluded only for delegated users; tenant-mapped ones sync on the tenant token.
+      const corrupted = seed('corrupted', 2, { status: MicrosoftUserStatus.CORRUPTED });
+      const seeds = [...healthy, ...inactive, ...corrupted];
+
+      // Graph latency makes the two replicas' creates overlap in (virtual) time.
+      const replicaA = buildChaosWorld(mockedAxios, {
+        seed: SEED,
+        users: seeds,
+        graphLatencyMs: { min: 1, max: 20 },
+      });
+      const replicaB = buildChaosWorld(mockedAxios, { seed: SEED + 1, reuse: replicaA.substrate });
+      const world = replicaA;
+      const runBothReplicas = () =>
+        drain(
+          Promise.all([
+            replicaA.services.subscriptionService.verifySubscriptionHealth(),
+            replicaB.services.subscriptionService.verifySubscriptionHealth(),
+          ]),
+        );
+      const eventsOnBoth = (name: string) => [
+        ...replicaA.helpers.eventsNamed(name),
+        ...replicaB.helpers.eventsNamed(name),
+      ];
+      const tokenRoutes: Array<[string, string]> =
+        mode.label === 'app-only'
+          ? [['auth.appOnlyToken', world.defaultTenantId]]
+          : seeds.map((s) => ['auth.delegatedToken', String(world.helpers.internalIdOf(s.externalUserId))]);
+      /** The expired rows seeded for `users` (one each). */
+      const seededRowsOf = (users: SeedUser[]) => {
+        const ids = new Set(users.map((s) => world.helpers.internalIdOf(s.externalUserId)));
+        const rows = world.db.subscriptions.filter(
+          (sub) => ids.has(sub.userId) && sub.subscriptionId.startsWith('seed-sub-'),
+        );
+        expect(rows).toHaveLength(users.length);
+        return rows;
+      };
+
+      // ── 1. A health check DURING the outage changes nothing it could need later ────────────
+      for (const [route, key] of tokenRoutes) world.engine.alwaysFail(route, key, 500);
+      await runBothReplicas();
+
+      expect(world.metrics.attemptsFor('subs.create')).toBe(0);
+      expect(seededRowsOf([...healthy, ...corrupted]).every((row) => row.isActive)).toBe(true);
+      expect(eventsOnBoth(OutlookEventTypes.LIFECYCLE_MISSED)).toHaveLength(0);
+      // Permanent failures don't wait for tokens: an inactive user's rows are dropped right away.
+      expect(seededRowsOf(inactive).every((row) => !row.isActive)).toBe(true);
+
+      // ── 2. Tokens work again: the next run heals ──────────────────────────────────────────
+      for (const [route, key] of tokenRoutes) world.engine.clearPlan(route, key);
+      await runBothReplicas();
+
+      const recovered = mode.label === 'app-only' ? [...healthy, ...corrupted] : healthy;
+      for (const s of recovered) {
+        const subs = world.helpers.activeDbSubsOf(s.externalUserId);
+        expect(subs).toHaveLength(1);
+        expect(subs[0].resource.startsWith(mode.resourcePrefix)).toBe(true);
+        expect(subs[0].expirationDateTime.getTime()).toBeGreaterThan(Date.now());
+        expect(world.graph.subscriptions.has(subs[0].subscriptionId)).toBe(true);
+      }
+      expect(seededRowsOf(recovered).every((row) => !row.isActive)).toBe(true);
+      // Exactly one create per recovered user across BOTH replicas: no double-subscribed mailbox.
+      expect(world.metrics.attemptsFor('subs.create')).toBe(recovered.length);
+      expect(world.graph.subscriptionIdsForResourcePrefix(mode.resourcePrefix)).toHaveLength(recovered.length);
+      // One catch-up (delta reconcile) trigger per recovered user.
+      const missed = eventsOnBoth(OutlookEventTypes.LIFECYCLE_MISSED).map(
+        (e) => (e.payload as { userId: number }).userId,
+      );
+      expect(missed.sort((a, b) => a - b)).toEqual(
+        recovered.map((s) => world.helpers.internalIdOf(s.externalUserId)).sort((a, b) => a - b),
+      );
+      expect(
+        eventsOnBoth(OutlookEventTypes.SUBSCRIPTION_RECREATED).filter(
+          (e) => (e.payload as { reason: string }).reason === 'health_check_expired',
+        ),
+      ).toHaveLength(recovered.length);
+      for (const s of inactive) {
+        expect(world.helpers.activeDbSubsOf(s.externalUserId)).toHaveLength(0);
+      }
+      if (mode.label === 'delegated') {
+        // CORRUPTED delegated users are left for re-auth: rows untouched.
+        expect(seededRowsOf(corrupted).every((row) => row.isActive)).toBe(true);
+      }
+
+      // ── 3. Idempotent: another run finds nothing to do ────────────────────────────────────
+      await runBothReplicas();
+      expect(world.metrics.attemptsFor('subs.create')).toBe(recovered.length);
+      expect(eventsOnBoth(OutlookEventTypes.LIFECYCLE_MISSED)).toHaveLength(recovered.length);
+
+      console.log(world.metrics.report(`expired-recovery ${mode.label} seed=${SEED}`));
     });
   },
 );

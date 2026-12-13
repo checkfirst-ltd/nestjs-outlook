@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, MoreThan, In, Not } from 'typeorm';
+import { Repository, MoreThan, LessThanOrEqual, In, Not } from 'typeorm';
 import { OutlookWebhookSubscription } from '../entities/outlook-webhook-subscription.entity';
 import { TtlCache } from '../utils/ttl-cache.util';
 
@@ -113,6 +113,32 @@ export class OutlookWebhookSubscriptionRepository {
         isActive: true,
         expirationDateTime: MoreThan(now),
       },
+    });
+  }
+
+  /**
+   * Find rows still flagged `isActive` whose `expirationDateTime` has already passed: the
+   * subscription is gone at Microsoft but was never renewed or replaced locally (for example
+   * because tokens failed for longer than the 72 h subscription lifetime).
+   *
+   * The complement of {@link findActiveSubscriptions}, which keeps only unexpired rows. Used by
+   * the health check's expired-subscription recovery pass. Ordered oldest-expiry first.
+   *
+   * @param excludeUserIds - Internal user ids to leave out (for example CORRUPTED delegated users).
+   */
+  async findExpiredActiveSubscriptions(
+    excludeUserIds?: number[],
+  ): Promise<OutlookWebhookSubscription[]> {
+    const now = new Date();
+    return this.repository.find({
+      where: {
+        isActive: true,
+        expirationDateTime: LessThanOrEqual(now),
+        ...(excludeUserIds && excludeUserIds.length > 0
+          ? { userId: Not(In(excludeUserIds)) }
+          : {}),
+      },
+      order: { expirationDateTime: 'ASC', id: 'ASC' },
     });
   }
 

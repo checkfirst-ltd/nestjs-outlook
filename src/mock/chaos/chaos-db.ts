@@ -95,6 +95,22 @@ export class ChaosDb {
         await this.touch('subs.findActiveByUserId', String(userId));
         return this.subscriptions.find((s) => s.userId === userId && s.isActive) ?? null;
       },
+      // Mirrors the real repository: active AND not expired, optionally excluding users.
+      findActiveSubscriptions: async (excludeUserIds?: number[]) => {
+        await this.touch('subs.findActiveSubscriptions', '*');
+        const excluded = new Set(excludeUserIds ?? []);
+        return this.subscriptions.filter(
+          (s) => s.isActive && s.expirationDateTime.getTime() > now() && !excluded.has(s.userId),
+        );
+      },
+      // Mirrors the real repository: active AND expired, oldest expiry first.
+      findExpiredActiveSubscriptions: async (excludeUserIds?: number[]) => {
+        await this.touch('subs.findExpiredActiveSubscriptions', '*');
+        const excluded = new Set(excludeUserIds ?? []);
+        return this.subscriptions
+          .filter((s) => s.isActive && s.expirationDateTime.getTime() <= now() && !excluded.has(s.userId))
+          .sort((a, b) => a.expirationDateTime.getTime() - b.expirationDateTime.getTime() || a.id - b.id);
+      },
       findActiveByUserIds: async (userIds: number[]) => {
         await this.touch('subs.findActiveByUserIds', String(userIds.length));
         const ids = new Set(userIds);
@@ -201,13 +217,17 @@ export class ChaosDb {
   }
 
   /**
-   * Interprets the exact query-builder shapes `clearTenantUserMappings` issues:
-   * select refresh tokens / bulk unmap UPDATE / bulk DELETE, filtered by `tenant_id = :id`
-   * and `refresh_token IS [NOT] NULL`.
+   * Interprets the exact query-builder shapes the services issue:
+   * - `clearTenantUserMappings`: select refresh tokens / bulk unmap UPDATE / bulk DELETE,
+   *   filtered by `tenant_id = :id` and `refresh_token IS [NOT] NULL`.
+   * - the health check's CORRUPTED exclusion: select ids filtered by `status = :status` and
+   *   "not tenant-mapped" (`tenant_id IS NULL OR microsoft_user_id IS NULL`).
    */
   private buildUserQueryBuilder() {
     let tenantInternalId: number | null = null;
     let refreshTokenFilter: 'not-null' | 'null' | null = null;
+    let statusFilter: string | null = null;
+    let notTenantMappedOnly = false;
     let operation: 'select' | 'update' | 'delete' = 'select';
     let setPayload: Partial<MicrosoftUser> | null = null;
 
@@ -215,12 +235,16 @@ export class ChaosDb {
       if (clause.includes('tenant_id = :id')) tenantInternalId = Number(params?.id);
       else if (clause.includes('refresh_token IS NOT NULL')) refreshTokenFilter = 'not-null';
       else if (clause.includes('refresh_token IS NULL')) refreshTokenFilter = 'null';
+      else if (clause.includes('status = :status')) statusFilter = String(params?.status);
+      else if (clause.includes('tenant_id IS NULL OR u.microsoft_user_id IS NULL')) notTenantMappedOnly = true;
       else throw new Error(`ChaosDb: unsupported where clause "${clause}"`);
     };
 
     const selectRows = (): MicrosoftUser[] =>
       this.users.filter((u) => {
-        if (u.tenant?.id !== tenantInternalId) return false;
+        if (tenantInternalId !== null && u.tenant?.id !== tenantInternalId) return false;
+        if (statusFilter !== null && u.status !== statusFilter) return false;
+        if (notTenantMappedOnly && u.tenant && u.microsoftUserId) return false;
         if (refreshTokenFilter === 'not-null') return u.refreshToken !== null;
         if (refreshTokenFilter === 'null') return u.refreshToken === null;
         return true;
@@ -249,8 +273,8 @@ export class ChaosDb {
         return qb;
       },
       getRawMany: async <T>(): Promise<T[]> => {
-        await this.touch('users.qb.select', String(tenantInternalId));
-        return selectRows().map((u) => ({ refreshToken: u.refreshToken }) as T);
+        await this.touch('users.qb.select', String(tenantInternalId ?? statusFilter));
+        return selectRows().map((u) => ({ id: u.id, refreshToken: u.refreshToken }) as T);
       },
       execute: async (): Promise<{ affected: number }> => {
         await this.touch(`users.qb.${operation}`, String(tenantInternalId));

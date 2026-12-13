@@ -126,6 +126,11 @@ export class ChaosEngine {
     this.plans.set(this.planKey(route, key), { status, remaining: times, afterExecute: false });
   }
 
+  /** Remove the plan for (route, key) — e.g. "the outage is over" after an `alwaysFail`. */
+  clearPlan(route: string, key: string): void {
+    this.plans.delete(this.planKey(route, key));
+  }
+
   /**
    * Fail the first `times` attempts AFTER the state mutation has been applied — the request
    * reached Graph and took effect, but the response was lost (at-least-once semantics). A
