@@ -1,5 +1,12 @@
 # Changelog
 
+## [10.5.3](https://github.com/checkfirst-ltd/nestjs-outlook/compare/v10.5.2...v10.5.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* **calendar:** retry throttled items in batch requests ([#229](https://github.com/checkfirst-ltd/nestjs-outlook/issues/229)) ([1a1dff0](https://github.com/checkfirst-ltd/nestjs-outlook/commit/1a1dff098abe775ec96d6e1468b06b103d992e10))
+
 ## [10.5.2](https://github.com/checkfirst-ltd/nestjs-outlook/compare/v10.5.1...v10.5.2) (2026-12-10)
 
 
