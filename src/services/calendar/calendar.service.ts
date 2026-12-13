@@ -2,7 +2,15 @@ import { Injectable, Logger, Inject, forwardRef, Optional } from "@nestjs/common
 import { EventEmitter2 } from "@nestjs/event-emitter";
 import { Client } from "@microsoft/microsoft-graph-client";
 import axios from "axios";
-import { Event, Calendar, ChangeNotification, BatchRequestPayload, BatchResponsePayload } from "../../types";
+import {
+  Event,
+  Calendar,
+  ChangeNotification,
+  BatchRequest,
+  BatchRequestPayload,
+  BatchResponse,
+  BatchResponsePayload,
+} from "../../types";
 import { MicrosoftAuthService } from "../auth/microsoft-auth.service";
 import { AppOnlyAuthService } from "../auth/app-only-auth.service";
 import { OutlookDeltaLinkRepository } from "../../repositories/outlook-delta-link.repository";
@@ -20,10 +28,12 @@ import { MicrosoftSubscriptionService } from "../subscription/microsoft-subscrip
 import { executeGraphApiCall } from "../../utils/outlook-api-executor.util";
 import { GraphRateLimiterService } from "../shared/graph-rate-limiter.service";
 import {
+  delay,
   extractErrorInfo,
   extractExistingEventId,
   extractRetryAfterSeconds,
   isDuplicateTransactionIdError,
+  retryAfterSecondsFromHeaders,
 } from "../../utils/retry.util";
 import { DuplicateTransactionIdError } from "../../errors/duplicate-transaction-id.error";
 import { TtlCache } from "../../utils/ttl-cache.util";
@@ -50,6 +60,18 @@ const CALENDAR_VIEW_PAGE_SIZE = 100;
 /** Bounds a transactionId scan; 20 pages is 2,000 events in a window of a few days. */
 const CALENDAR_VIEW_MAX_PAGES = 20;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Rounds of resending the items of a `$batch` that Graph answered 429. Graph runs the items of a
+ * batch in parallel, so 20 requests for one mailbox can go past its concurrency limit
+ * ("Application is over its MailboxConcurrency limit"): some items are throttled, the rest
+ * succeed.
+ */
+const BATCH_THROTTLE_MAX_RETRIES = 3;
+/** Wait before resending throttled items when none of them carries a Retry-After. */
+const BATCH_THROTTLE_DEFAULT_WAIT_SECONDS = 5;
+/** Longest wait before resending throttled items, whatever their Retry-After asks. */
+const BATCH_THROTTLE_MAX_WAIT_SECONDS = 30;
 
 /** Read a time as UTC when it carries no offset, as the payloads this library builds do. */
 function parseAsUtc(value: string | Date): Date {
@@ -633,19 +655,117 @@ export class CalendarService {
   }
 
   /**
-   * Delete multiple events in a single batch request
-   * Uses Microsoft Graph $batch API for efficient batch deletion
+   * Send one mailbox's requests as a `$batch` and return the final answer to each request, with
+   * its position in `requests`.
    *
-   * @param eventIds - Array of event IDs to delete
-   * @param externalUserId - External user ID
-   * @param calendarId - Calendar ID
-   * @returns Results array with success/failure for each event
+   * Graph runs the items of a batch in parallel, which can go past the mailbox's concurrency
+   * limit: those items answer 429 while the others succeed. Only the throttled items are sent
+   * again, up to {@link BATCH_THROTTLE_MAX_RETRIES} times, each time after the longest
+   * Retry-After among them (5 s when none has one, at most 30 s). An item still throttled after
+   * the last round keeps its 429 answer.
    *
-   * @remarks
-   * - Processes up to 20 events per batch (Microsoft Graph limit)
-   * - Returns success for 404 errors (already deleted events)
-   * - Continues processing even if some deletions fail
+   * Every round uses the request's position as its batch `id`, so each answer maps back to its
+   * request whichever round it came from and in whatever order Graph answers.
+   *
+   * Throttled items do not feed the circuit breaker: one busy mailbox would trip it for every
+   * mailbox. A resend still acquires a rate-limit permit first, so it waits while the breaker is
+   * open or the mailbox is cooling down.
+   *
+   * @throws When the first `$batch` call fails as a whole. When a resend fails as a whole, or its
+   *   permit cannot be acquired, the retries stop and the items in it keep their 429 answers.
    */
+  private async sendBatchRetryingThrottled<T>(
+    requests: Array<Omit<BatchRequest, 'id'>>,
+    accessToken: string,
+    externalUserId: string,
+    resourceName: string,
+  ): Promise<Array<{ position: number; response: BatchResponse<T> }>> {
+    const answers = new Map<number, BatchResponse<T>>();
+    let pending = requests.map((_, position) => position);
+    let waitSeconds = 0;
+
+    for (let round = 0; ; round++) {
+      const sent = pending;
+      try {
+        if (round > 0) {
+          await delay(waitSeconds * 1000);
+          await this.rateLimiter.acquirePermit(externalUserId);
+        }
+
+        const response = await executeGraphApiCall(
+          () => axios.post<BatchResponsePayload<T>>(
+            'https://graph.microsoft.com/v1.0/$batch',
+            { requests: sent.map((position) => ({ ...requests[position], id: `${position}` })) },
+            {
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+                'Prefer': 'IdType="ImmutableId"',
+              },
+            }
+          ),
+          {
+            logger: this.logger,
+            resourceName:
+              round === 0 ? resourceName : `${resourceName} (throttle retry ${round}/${BATCH_THROTTLE_MAX_RETRIES})`,
+            maxRetries: 7,
+          }
+        );
+
+        const batchResponse = response?.data;
+        if (!batchResponse) {
+          throw new Error('Batch request returned null response');
+        }
+
+        batchResponse.responses.forEach((answer, k) => {
+          answers.set(batchRequestIndex(answer, sent[k]), answer);
+        });
+      } catch (error) {
+        if (round === 0) {
+          throw error;
+        }
+        const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+        this.logger.warn(
+          `Resending ${sent.length} throttled items of ${resourceName} failed, so they stay throttled: ${errorMessage}`
+        );
+        break;
+      } finally {
+        if (round > 0) {
+          this.rateLimiter.releasePermit(externalUserId);
+        }
+      }
+
+      pending = sent.filter((position) => answers.get(position)?.status === 429);
+      if (pending.length === 0) {
+        break;
+      }
+      if (round === BATCH_THROTTLE_MAX_RETRIES) {
+        this.logger.warn(
+          `${pending.length} items of ${resourceName} were still throttled (429) after ` +
+            `${BATCH_THROTTLE_MAX_RETRIES} retries`
+        );
+        break;
+      }
+
+      const longestRetryAfter = Math.max(
+        0,
+        ...pending.map((position) => retryAfterSecondsFromHeaders(answers.get(position)?.headers) ?? 0),
+      );
+      waitSeconds = Math.min(
+        longestRetryAfter || BATCH_THROTTLE_DEFAULT_WAIT_SECONDS,
+        BATCH_THROTTLE_MAX_WAIT_SECONDS,
+      );
+      this.logger.warn(
+        `${pending.length} of ${requests.length} items of ${resourceName} were throttled (429); ` +
+          `resending them in ${waitSeconds}s (retry ${round + 1}/${BATCH_THROTTLE_MAX_RETRIES})`
+      );
+    }
+
+    return [...answers.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([position, response]) => ({ position, response }));
+  }
+
   /**
    * Create multiple events in a single batch request
    * Uses Microsoft Graph $batch API for efficient batch creation
@@ -661,6 +781,9 @@ export class CalendarService {
    * - Continues processing even if some creations fail
    * - An item refused because its transactionId is taken adopts the event holding it, as
    *   {@link createEvent} does, and is reported as a success with `adoptedExisting: true`
+   * - Items Graph throttles (429) are sent again, see {@link sendBatchRetryingThrottled}. A
+   *   resent create carries the same transactionId, so one that a retry finds already made is
+   *   adopted like any other duplicate
    */
   async createBatchEvents(
     events: Partial<Event>[],
@@ -689,10 +812,12 @@ export class CalendarService {
         await this.rateLimiter.acquirePermit(externalUserId);
 
         try {
-          // Build batch request payload
-          const batchPayload: BatchRequestPayload = {
-            requests: batchEvents.map((event, index) => ({
-              id: `${index}`,
+          this.logger.log(
+            `Creating batch of ${batchEvents.length} events in calendar ${calendarId} for user ${externalUserId}`
+          );
+
+          const answers = await this.sendBatchRetryingThrottled<Event>(
+            batchEvents.map((event) => ({
               method: 'POST',
               url: `${resourceBase}/calendars/${calendarId}/events`,
               body: event,
@@ -701,41 +826,14 @@ export class CalendarService {
                 'Prefer': 'IdType="ImmutableId"',
               },
             })),
-          };
-
-          this.logger.log(
-            `Creating batch of ${batchEvents.length} events in calendar ${calendarId} for user ${externalUserId}`
+            accessToken,
+            externalUserId,
+            `batch create ${batchEvents.length} events for user ${externalUserId}`,
           );
 
-          // Execute batch request with retry and rate limiting
-          const response = await executeGraphApiCall(
-            () => axios.post<BatchResponsePayload<Event>>(
-              'https://graph.microsoft.com/v1.0/$batch',
-              batchPayload,
-              {
-                headers: {
-                  Authorization: `Bearer ${accessToken}`,
-                  'Content-Type': 'application/json',
-                  'Prefer': 'IdType="ImmutableId"',
-                },
-              }
-            ),
-            {
-              logger: this.logger,
-              resourceName: `batch create ${batchEvents.length} events for user ${externalUserId}`,
-              maxRetries: 7,
-            }
-          );
-
-          const batchResponse = response?.data;
-
-          if (!batchResponse) {
-            throw new Error('Batch request returned null response');
-          }
-
-          // Process batch results
-          batchResponse.responses.forEach((response, position) => {
-            const globalIndex = i + batchRequestIndex(response, position);
+          // Process batch results: the final answer to each item, whichever round it came from
+          answers.forEach(({ position, response }) => {
+            const globalIndex = i + position;
 
             // Success: 201 (Created)
             if (response.status === 201) {
@@ -842,6 +940,7 @@ export class CalendarService {
    * - Processes up to 20 events per batch (Microsoft Graph limit)
    * - Returns updated event data for successful updates
    * - Continues processing even if some updates fail
+   * - Items Graph throttles (429) are sent again, see {@link sendBatchRetryingThrottled}
    */
   async updateBatchEvents(
     updates: Array<{ eventId: string; updates: Partial<Event> }>,
@@ -864,54 +963,29 @@ export class CalendarService {
       for (let i = 0; i < updates.length; i += BATCH_SIZE) {
         const batchUpdates = updates.slice(i, i + BATCH_SIZE);
 
-        // Build batch request payload
-        const batchPayload: BatchRequestPayload = {
-          requests: batchUpdates.map((update, index) => ({
-            id: `${index}`,
-            method: 'PATCH',
-            url: `${resourceBase}/calendars/${calendarId}/events/${update.eventId}`,
-            body: update.updates,
-            headers: {
-              'Content-Type': 'application/json',
-              'Prefer': 'IdType="ImmutableId"',
-            },
-          })),
-        };
-
         this.logger.log(
           `Updating batch of ${batchUpdates.length} events in calendar ${calendarId} for user ${externalUserId}`
         );
 
         try {
-          // Execute batch request with retry and rate limiting
-          const response = await executeGraphApiCall(
-            () => axios.post<BatchResponsePayload<Event>>(
-              'https://graph.microsoft.com/v1.0/$batch',
-              batchPayload,
-              {
-                headers: {
-                  Authorization: `Bearer ${accessToken}`,
-                  'Content-Type': 'application/json',
-                  'Prefer': 'IdType="ImmutableId"',
-                },
-              }
-            ),
-            {
-              logger: this.logger,
-              resourceName: `batch update ${batchUpdates.length} events for user ${externalUserId}`,
-              maxRetries: 7,
-            }
+          const answers = await this.sendBatchRetryingThrottled<Event>(
+            batchUpdates.map((update) => ({
+              method: 'PATCH',
+              url: `${resourceBase}/calendars/${calendarId}/events/${update.eventId}`,
+              body: update.updates,
+              headers: {
+                'Content-Type': 'application/json',
+                'Prefer': 'IdType="ImmutableId"',
+              },
+            })),
+            accessToken,
+            externalUserId,
+            `batch update ${batchUpdates.length} events for user ${externalUserId}`,
           );
 
-          const batchResponse = response?.data;
-
-          if (!batchResponse) {
-            throw new Error('Batch request returned null response');
-          }
-
-          // Process batch results
-          batchResponse.responses.forEach((response, position) => {
-            const globalIndex = i + batchRequestIndex(response, position);
+          // Process batch results: the final answer to each item, whichever round it came from
+          answers.forEach(({ position, response }) => {
+            const globalIndex = i + position;
 
             // Success: 200 (OK)
             if (response.status === 200) {
@@ -976,6 +1050,21 @@ export class CalendarService {
     }
   }
 
+  /**
+   * Delete multiple events in a single batch request
+   * Uses Microsoft Graph $batch API for efficient batch deletion
+   *
+   * @param eventIds - Array of event IDs to delete
+   * @param externalUserId - External user ID
+   * @param calendarId - Calendar ID
+   * @returns Results array with success/failure for each event
+   *
+   * @remarks
+   * - Processes up to 20 events per batch (Microsoft Graph limit)
+   * - Returns success for 404 errors (already deleted events)
+   * - Continues processing even if some deletions fail
+   * - Items Graph throttles (429) are sent again, see {@link sendBatchRetryingThrottled}
+   */
   async deleteBatchEvents(
     eventIds: string[],
     externalUserId: string,
@@ -997,52 +1086,27 @@ export class CalendarService {
       for (let i = 0; i < eventIds.length; i += BATCH_SIZE) {
         const batchEventIds = eventIds.slice(i, i + BATCH_SIZE);
 
-        // Build batch request payload
-        const batchPayload: BatchRequestPayload = {
-          requests: batchEventIds.map((eventId, index) => ({
-            id: `${index}`,
-            method: 'DELETE',
-            url: `${resourceBase}/calendars/${calendarId}/events/${eventId}`,
-            headers: {
-              'Prefer': 'IdType="ImmutableId"',
-            },
-          })),
-        };
-
         this.logger.log(
           `Deleting batch of ${batchEventIds.length} events from calendar ${calendarId} for user ${externalUserId}`
         );
 
         try {
-          // Execute batch request with retry and rate limiting
-          const response = await executeGraphApiCall(
-            () => axios.post<BatchResponsePayload>(
-              'https://graph.microsoft.com/v1.0/$batch',
-              batchPayload,
-              {
-                headers: {
-                  Authorization: `Bearer ${accessToken}`,
-                  'Content-Type': 'application/json',
-                  'Prefer': 'IdType="ImmutableId"',
-                },
-              }
-            ),
-            {
-              logger: this.logger,
-              resourceName: `batch delete ${batchEventIds.length} events for user ${externalUserId}`,
-              maxRetries: 7,
-            }
+          const answers = await this.sendBatchRetryingThrottled(
+            batchEventIds.map((eventId) => ({
+              method: 'DELETE',
+              url: `${resourceBase}/calendars/${calendarId}/events/${eventId}`,
+              headers: {
+                'Prefer': 'IdType="ImmutableId"',
+              },
+            })),
+            accessToken,
+            externalUserId,
+            `batch delete ${batchEventIds.length} events for user ${externalUserId}`,
           );
 
-          const batchResponse = response?.data;
-
-          if (!batchResponse) {
-            throw new Error('Batch request returned null response');
-          }
-
-          // Process batch results
-          batchResponse.responses.forEach((response, position) => {
-            const eventId = batchEventIds[batchRequestIndex(response, position)];
+          // Process batch results: the final answer to each item, whichever round it came from
+          answers.forEach(({ position, response }) => {
+            const eventId = batchEventIds[position];
 
             // Success: 204 (No Content) or 404 (already deleted)
             if (response.status === 204 || response.status === 404) {

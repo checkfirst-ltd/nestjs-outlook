@@ -6,7 +6,7 @@ dep:
     - ai-agent
   owner: "@checkfirst-ltd"
   created: 2026-06-23
-  last_verified: 2026-11-18T22:38:11.432+02:00
+  last_verified: 2026-12-13T21:27:53.858+02:00
   confidence: high
   depends_on:
     - src/services/calendar/calendar.service.ts
@@ -109,6 +109,25 @@ and compares. Use it to find an event whose id was never stored.
 Batch methods chunk requests into Graph `$batch` calls (20 items per batch). Graph may answer
 the items of a batch in any order, so each answer is matched to its request by its `id`.
 `createBatchEvents` adopts an item whose transactionId is taken, as `createEvent` does.
+
+### Throttled items
+
+Graph runs the items of a batch in parallel, so a batch for a busy mailbox can go past the
+mailbox's concurrency limit. Some items then answer `429` ("Application is over its
+MailboxConcurrency limit") while the others succeed. `createBatchEvents`, `updateBatchEvents`
+and `deleteBatchEvents` resend only the throttled items, up to 3 times, and report each result
+at its original `index` (or event id for deletes).
+
+- **Wait.** Before each resend they wait for the longest `Retry-After` among the throttled items:
+  5 s if none has one, never more than 30 s. They then take a rate-limit permit, which also waits
+  while the circuit breaker is open.
+- **Giving up.** An item still throttled after the third retry is reported as failed with its
+  `429`, as before.
+- **Creates.** A resent create keeps its transactionId. If the throttled attempt did make the
+  event, the resend gets `ErrorDuplicateTransactionId` and adopts that event instead of making a
+  copy.
+- **Circuit breaker.** Throttled items do not count toward the breaker. It is shared by every
+  mailbox, and a single busy mailbox's batch would trip it for all of them.
 
 ## Other methods
 
