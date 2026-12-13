@@ -39,6 +39,8 @@ export interface BatchRequest {
   id: string;
   method: string;
   url: string;
+  body?: unknown;
+  headers?: Record<string, string>;
 }
 
 /**
@@ -47,6 +49,8 @@ export interface BatchRequest {
 export interface BatchResponse<T = unknown> {
   id: string;
   status: number;
+  /** The item's own headers, e.g. `Retry-After` on a throttled (429) item. */
+  headers?: Record<string, string>;
   body: T;
 }
 

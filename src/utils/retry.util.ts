@@ -263,6 +263,36 @@ export function isServerError(error: unknown): boolean {
   return false;
 }
 
+/** Microsoft recommends treating `Retry-After: 0` as a real wait, so no Retry-After is shorter. */
+const MIN_RETRY_AFTER_SECONDS = 5;
+
+/**
+ * Read the Retry-After header, in seconds, from a set of headers. The name is matched in any
+ * case: axios lowercases it, while the items of a `$batch` answer keep Graph's `Retry-After`.
+ * @param headers - The headers of an axios response or of one `$batch` item
+ * @returns Seconds to wait (at least 5), or null when there is no Retry-After in seconds
+ */
+export function retryAfterSecondsFromHeaders(headers: unknown): number | null {
+  const record = asRecord(headers);
+  if (!record) {
+    return null;
+  }
+
+  const name =
+    'retry-after' in record
+      ? 'retry-after'
+      : Object.keys(record).find((key) => key.toLowerCase() === 'retry-after');
+  if (name === undefined) {
+    return null;
+  }
+
+  // Retry-After can be a number of seconds or an HTTP date; only seconds are read.
+  const value = record[name];
+  const seconds =
+    typeof value === 'number' ? value : typeof value === 'string' ? parseInt(value, 10) : NaN;
+  return Number.isNaN(seconds) ? null : Math.max(seconds, MIN_RETRY_AFTER_SECONDS);
+}
+
 /**
  * Extract Retry-After header value from axios error
  * Microsoft Graph API returns this header on 429 rate limit errors
@@ -276,22 +306,7 @@ export function extractRetryAfterSeconds(error: unknown): number | null {
 
   // Check if this is an axios error with response headers
   if ('response' in error && error.response && typeof error.response === 'object') {
-    const response = error.response as { headers?: Record<string, unknown> };
-    if (response.headers && 'retry-after' in response.headers) {
-      const retryAfter = response.headers['retry-after'];
-
-      // Retry-After can be a number (seconds) or a date string
-      if (typeof retryAfter === 'string') {
-        const parsed = parseInt(retryAfter, 10);
-        if (!isNaN(parsed)) {
-          // Microsoft recommends treating Retry-After: 0 as a meaningful delay
-          // Use at least 5 seconds even if they say 0
-          return Math.max(parsed, 5);
-        }
-      } else if (typeof retryAfter === 'number') {
-        return Math.max(retryAfter, 5);
-      }
-    }
+    return retryAfterSecondsFromHeaders((error.response as { headers?: unknown }).headers);
   }
 
   return null;

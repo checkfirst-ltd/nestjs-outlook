@@ -8,6 +8,8 @@ import type { Event } from '../types';
  * - a create whose transactionId is already used answers 400 `ErrorDuplicateTransactionId`
  *   and names the holder in `@event.existingEventId`, exactly as production logs show
  * - a create can be told to write the event and then lose the answer as a 502
+ * - a request can be throttled with Graph's MailboxConcurrency 429, with or without a
+ *   Retry-After, as happens to some items of a `$batch` for a busy mailbox
  * - `$batch` can answer its items in reverse order, which Graph is allowed to do
  * - the calendar view pages with `$top`/`$skip` and an `@odata.nextLink`
  *
@@ -26,7 +28,16 @@ export interface RecordedRequest {
 
 interface Answer {
   status: number;
+  headers?: Record<string, string>;
   body?: unknown;
+}
+
+interface Throttle {
+  method: string;
+  pathIncludes: string;
+  remaining: number;
+  retryAfter?: string;
+  afterWrite: boolean;
 }
 
 interface BatchRequestItem {
@@ -37,6 +48,12 @@ interface BatchRequestItem {
 }
 
 const GRAPH_ROOT = 'https://graph.microsoft.com/v1.0';
+
+/** The answer Graph gives an item of a `$batch` that goes past the mailbox's concurrency limit. */
+const MAILBOX_CONCURRENCY_ERROR = {
+  code: 'ApplicationThrottled',
+  message: 'Application is over its MailboxConcurrency limit.',
+};
 
 const DUPLICATE_MESSAGE =
   "Your request can't be completed. The TransactionId specified in the request has already been used to create a different event.";
@@ -86,6 +103,7 @@ export class FakeGraphMailbox {
   private lostCreateAnswers = 0;
   private duplicatesWithoutHolder = false;
   private readonly forcedAnswers: Array<{ method: string; pathIncludes: string; answer: Answer }> = [];
+  private readonly throttles: Throttle[] = [];
   /** Answer `$batch` items last-first. Graph does not promise to keep the request order. */
   answerBatchesInReverse = false;
 
@@ -117,6 +135,28 @@ export class FakeGraphMailbox {
   /** Answer every request matching `method` and `pathIncludes` with `answer`. */
   forceAnswer(method: string, pathIncludes: string, answer: Answer): void {
     this.forcedAnswers.push({ method: method.toUpperCase(), pathIncludes, answer });
+  }
+
+  /**
+   * Answer the next `times` requests matching `method` and `pathIncludes` with Graph's
+   * MailboxConcurrency 429. Matching requests are counted in the order they arrive, so within a
+   * `$batch` the first matching item is throttled first.
+   * @param options.retryAfter - Retry-After header to put on the answer
+   * @param options.afterWrite - Carry the request out first, so only its answer is throttled
+   */
+  throttle(
+    method: string,
+    pathIncludes: string,
+    times: number,
+    options: { retryAfter?: string; afterWrite?: boolean } = {},
+  ): void {
+    this.throttles.push({
+      method: method.toUpperCase(),
+      pathIncludes,
+      remaining: times,
+      retryAfter: options.retryAfter,
+      afterWrite: options.afterWrite ?? false,
+    });
   }
 
   /** The events that carry a transactionId: copies of one appointment show up here. */
@@ -159,7 +199,12 @@ export class FakeGraphMailbox {
     }
     const responses = payload.requests.map((item) => {
       const answer = this.handle(item.method.toUpperCase(), item.url, item.body, true);
-      return { id: item.id, status: answer.status, body: answer.body };
+      return {
+        id: item.id,
+        status: answer.status,
+        ...(answer.headers ? { headers: answer.headers } : {}),
+        body: answer.body,
+      };
     });
     if (this.answerBatchesInReverse) {
       responses.reverse();
@@ -189,6 +234,26 @@ export class FakeGraphMailbox {
       return forced.answer;
     }
 
+    const throttle = this.throttles.find(
+      (t) => t.remaining > 0 && t.method === method && path.includes(t.pathIncludes),
+    );
+    if (throttle) {
+      throttle.remaining--;
+      if (throttle.afterWrite) {
+        this.serve(method, path, body);
+      }
+      return {
+        status: 429,
+        ...(throttle.retryAfter ? { headers: { 'Retry-After': throttle.retryAfter } } : {}),
+        body: { error: MAILBOX_CONCURRENCY_ERROR },
+      };
+    }
+
+    return this.serve(method, path, body);
+  }
+
+  /** What Graph does with a request that is neither forced nor throttled. */
+  private serve(method: string, path: string, body: unknown): Answer {
     const [route, query = ''] = path.split('?');
     const segments = route.split('/').filter(Boolean);
 

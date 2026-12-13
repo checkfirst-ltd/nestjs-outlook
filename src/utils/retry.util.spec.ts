@@ -2,7 +2,9 @@ import {
   extractErrorInfo,
   extractExistingEventId,
   isDuplicateTransactionIdError,
+  extractRetryAfterSeconds,
   isNonRetryableError,
+  retryAfterSecondsFromHeaders,
   retryWithBackoff,
 } from './retry.util';
 import { duplicateTransactionIdBody } from '../mock/fake-graph-mailbox';
@@ -79,6 +81,21 @@ describe('duplicate transactionId errors', () => {
   it('is non-retryable, while other 400s stay retryable as before', () => {
     expect(isNonRetryableError(sdkDuplicate())).toBe(true);
     expect(isNonRetryableError(graphError(400, 'ErrorInvalidRequest'))).toBe(false);
+  });
+});
+
+describe('Retry-After', () => {
+  it('reads the header in any case: axios lowercases it, $batch items keep Retry-After', () => {
+    expect(retryAfterSecondsFromHeaders({ 'Retry-After': '12' })).toBe(12);
+    expect(retryAfterSecondsFromHeaders({ 'retry-after': '12' })).toBe(12);
+    expect(extractRetryAfterSeconds({ response: { status: 429, headers: { 'retry-after': 12 } } })).toBe(12);
+  });
+
+  it('waits at least 5 s, and ignores a missing header or an HTTP date', () => {
+    expect(retryAfterSecondsFromHeaders({ 'Retry-After': '0' })).toBe(5);
+    expect(retryAfterSecondsFromHeaders({ 'Content-Type': 'application/json' })).toBeNull();
+    expect(retryAfterSecondsFromHeaders({ 'Retry-After': 'Wed, 21 Oct 2026 07:28:00 GMT' })).toBeNull();
+    expect(retryAfterSecondsFromHeaders(undefined)).toBeNull();
   });
 });
 
