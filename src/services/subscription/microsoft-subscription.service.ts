@@ -18,6 +18,7 @@ import { MicrosoftUserStatus } from '../../enums/microsoft-user-status.enum';
 import { UserIdConverterService } from '../shared/user-id-converter.service';
 import { GraphRateLimiterService } from '../shared/graph-rate-limiter.service';
 import { executeGraphApiCall } from '../../utils/outlook-api-executor.util';
+import { describeError, errorStack } from '../../utils/safe-error.util';
 
 /**
  * Microsoft Graph API subscription structure
@@ -571,7 +572,7 @@ export class MicrosoftSubscriptionService {
           `Message: ${JSON.stringify(error.response?.data)}`
         );
       } else {
-        this.logger.error(`[${correlationId}] Failed to create webhook subscription:`, error);
+        this.logger.error(`[${correlationId}] Failed to create webhook subscription: ${describeError(error)}`, errorStack(error));
       }
       throw new Error(`Failed to create webhook subscription: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
@@ -1856,7 +1857,7 @@ export class MicrosoftSubscriptionService {
           `Message: ${JSON.stringify(error.response?.data)}`
         );
       } else {
-        this.logger.error(`[${correlationId}] Failed to create app-only webhook subscription:`, error);
+        this.logger.error(`[${correlationId}] Failed to create app-only webhook subscription: ${describeError(error)}`, errorStack(error));
       }
       throw new Error(
         `Failed to create app-only webhook subscription: ${error instanceof Error ? error.message : 'Unknown error'}`
